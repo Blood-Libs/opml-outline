@@ -1,0 +1,772 @@
+/// Comprehensive unit and spec-conformance test suite for `opml_outline`.
+namespace opml_outline
+
+// ---------------------------------------------------------------------------
+// 1. Core OPML 1.0, 1.1 & 2.0 Parsing
+// ---------------------------------------------------------------------------
+
+test "parse_minimum_valid_opml_2_0" {
+    let xml: str = """
+<opml version="2.0">
+  <head/>
+  <body>
+    <outline text="Outline Text"/>
+  </body>
+</opml>
+"""
+    let doc: Opml = parse_opml_str(xml)?
+    assert doc.version == "2.0"
+    assert doc.head == .Some(Head.new())
+    assert doc.body.outlines.len() == 1u64
+    assert doc.body.outlines[0u64].text == "Outline Text"
+    assert doc.body.outlines[0u64].outlines.is_empty()
+}
+
+test "parse_opml_1_0_omitted_text_with_title" {
+    let xml: str = """
+<opml version="1.0">
+  <head/>
+  <body>
+    <outline title="Outline Title"/>
+  </body>
+</opml>
+"""
+    let doc: Opml = parse_opml_str(xml)?
+    assert doc.version == "1.0"
+    assert doc.body.outlines.len() == 1u64
+    assert doc.body.outlines[0u64].text == ""
+    assert doc.body.outlines[0u64].title == .Some("Outline Title")
+}
+
+test "parse_opml_1_1_and_missing_head" {
+    let xml: str = "<opml version=\"1.1\"><body><outline text=\"Legacy Node\"/></body></opml>"
+    let doc: Opml = parse_opml_str(xml)?
+    assert doc.version == "1.1"
+    assert doc.head.is_none()
+    assert doc.body.outlines.len() == 1u64
+    assert doc.body.outlines[0u64].text == "Legacy Node"
+}
+
+test "parse_empty_docs_and_empty_expansion_state" {
+    let xml: str = """
+<opml version="2.0">
+  <head>
+    <docs />
+    <expansionState></expansionState>
+  </head>
+  <body>
+    <outline text="Outline Text"/>
+  </body>
+</opml>
+"""
+    let doc: Opml = parse_opml_str(xml)?
+    let .Some(h) = doc.head else { assert false; return }
+    assert h.docs == .Some("")
+    assert h.expansion_state == .Some("")
+    let idx: Vec<u64> = h.expansion_indices()?
+    assert idx.is_empty()
+}
+
+test "parse_all_head_fields_and_all_outline_attrs" {
+    let xml: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>Title</title>
+    <dateCreated>Mon, 01 Jan 2024 00:00:00 GMT</dateCreated>
+    <dateModified>Tue, 02 Jan 2024 12:30:00 GMT</dateModified>
+    <ownerName>Editor Name</ownerName>
+    <ownerEmail>editor@example.org</ownerEmail>
+    <ownerId>https://example.org/profile</ownerId>
+    <docs>http://opml.org/spec2.opml</docs>
+    <expansionState>0, 1, 5, 12</expansionState>
+    <vertScrollState>0</vertScrollState>
+    <windowTop>1</windowTop>
+    <windowLeft>-12</windowLeft>
+    <windowBottom>600</windowBottom>
+    <windowRight>960</windowRight>
+  </head>
+  <body>
+    <outline text="Outline Text"
+      type="rss"
+      isBreakpoint="true"
+      isComment="true"
+      created="Mon, 01 Jan 2024 01:00:00 GMT"
+      category="/Tech/Systems,/Podcasts"
+      xmlUrl="https://feeds.example.org/parent.xml"
+      description="Parent Description"
+      htmlUrl="https://example.org/parent"
+      language="en-US"
+      title="Parent Title"
+      version="RSS2"
+      url="https://example.org/parent.opml">
+      <outline text="Nested Outline Text"
+        type="atom"
+        isBreakpoint="true"
+        isComment="false"
+        created="Tue, 02 Jan 2024 02:00:00 GMT"
+        category="/Tech/Compilers"
+        xmlUrl="https://feeds.example.org/child.xml"
+        description="Child Description"
+        htmlUrl="https://example.org/child"
+        language="pt-BR"
+        title="Child Title"
+        version="Atom"
+        url="https://example.org/child.opml"/>
+    </outline>
+  </body>
+</opml>
+"""
+    let doc: Opml = parse_opml_str(xml)?
+    assert doc.version == "2.0"
+    let .Some(h) = doc.head else { assert false; return }
+    assert h.title == .Some("Title")
+    assert h.date_created == .Some("Mon, 01 Jan 2024 00:00:00 GMT")
+    assert h.date_modified == .Some("Tue, 02 Jan 2024 12:30:00 GMT")
+    assert h.owner_name == .Some("Editor Name")
+    assert h.owner_email == .Some("editor@example.org")
+    assert h.owner_id == .Some("https://example.org/profile")
+    assert h.docs == .Some("http://opml.org/spec2.opml")
+    assert h.expansion_state == .Some("0, 1, 5, 12")
+    assert h.vert_scroll_state == .Some(0i32)
+    assert h.window_top == .Some(1i32)
+    assert h.window_left == .Some(-12i32)
+    assert h.window_bottom == .Some(600i32)
+    assert h.window_right == .Some(960i32)
+    assert h.expansion_indices()? == [0u64, 1u64, 5u64, 12u64]
+
+    assert doc.body.outlines.len() == 1u64
+    let parent: Outline = doc.body.outlines[0u64].clone()
+    assert parent.text == "Outline Text"
+    assert parent.outline_type == .Some("rss")
+    assert parent.is_breakpoint == .Some(true)
+    assert parent.is_comment == .Some(true)
+    assert parent.created == .Some("Mon, 01 Jan 2024 01:00:00 GMT")
+    assert parent.category == .Some("/Tech/Systems,/Podcasts")
+    assert parent.xml_url == .Some("https://feeds.example.org/parent.xml")
+    assert parent.description == .Some("Parent Description")
+    assert parent.html_url == .Some("https://example.org/parent")
+    assert parent.language == .Some("en-US")
+    assert parent.title == .Some("Parent Title")
+    assert parent.version == .Some("RSS2")
+    assert parent.url == .Some("https://example.org/parent.opml")
+    assert parent.outlines.len() == 1u64
+
+    let child: Outline = parent.outlines[0u64].clone()
+    assert child.text == "Nested Outline Text"
+    assert child.outline_type == .Some("atom")
+    assert child.is_breakpoint == .Some(true)
+    assert child.is_comment == .Some(false)
+    assert child.language == .Some("pt-BR")
+    assert child.outlines.is_empty()
+}
+
+test "parse_deep_6_level_hierarchy_and_mixed_closing" {
+    let xml: str = """
+<opml version="2.0">
+  <head><title>Deep Tree</title></head>
+  <body>
+    <outline text="L1">
+      <outline text="L2">
+        <outline text="L3">
+          <outline text="L4">
+            <outline text="L5">
+              <outline text="L6-LeafA" xmlUrl="https://feeds.example.org/a.xml"/>
+              <outline text="L6-LeafB" xmlUrl="https://feeds.example.org/b.xml"></outline>
+            </outline>
+          </outline>
+        </outline>
+      </outline>
+      <outline text="L2-Sibling"/>
+    </outline>
+  </body>
+</opml>
+"""
+    let doc: Opml = parse_opml_str(xml)?
+    assert doc.outline_count() == 8u64
+    assert doc.max_depth() == 6u64
+    let feeds: Vec<FlattenedFeed> = flatten_feeds(doc)
+    assert feeds.len() == 2u64
+    assert feeds[0u64].depth == 5u64
+    assert feeds[0u64].folder_path == ["L1", "L2", "L3", "L4", "L5"]
+    assert feeds[1u64].text == "L6-LeafB"
+    assert feeds[1u64].folder_path == ["L1", "L2", "L3", "L4", "L5"]
+}
+
+test "parse_spec_samples_places_script_directory_and_subscriptions" {
+    let script_xml: str = """
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<opml version="2.0">
+  <head>
+    <title>sampleScript</title>
+    <expansionState>1, 2, 4</expansionState>
+    <vertScrollState>1</vertScrollState>
+  </head>
+  <body>
+    <outline text="Changes" isComment="true">
+      <outline text="Change &quot;playlist&quot; to &quot;radio&quot;."/>
+    </outline>
+    <outline text="on main ()">
+      <outline text="run()" isBreakpoint="true"/>
+    </outline>
+  </body>
+</opml>
+"""
+    let doc: Opml = parse_opml_str(script_xml)?
+    assert doc.outline_count() == 4u64
+    assert doc.body.outlines[0u64].is_comment == .Some(true)
+    assert doc.body.outlines[0u64].outlines[0u64].text == "Change \"playlist\" to \"radio\"."
+    assert doc.body.outlines[1u64].outlines[0u64].is_breakpoint == .Some(true)
+
+    let dir_xml: str = """
+<opml version="2.0">
+  <head><title>Directory</title></head>
+  <body>
+    <outline text="Podcasts" type="link" url="https://example.org/podcasts.opml"/>
+    <outline text="Blogs" type="include" url="https://example.org/blogs.opml"/>
+  </body>
+</opml>
+"""
+    let dir: Opml = parse_opml_str(dir_xml)?
+    assert dir.body.outlines.len() == 2u64
+    assert dir.body.outlines[0u64].outline_type == .Some("link")
+    assert dir.body.outlines[1u64].outline_type == .Some("include")
+    assert dir.body.outlines[1u64].url == .Some("https://example.org/blogs.opml")
+}
+
+// ---------------------------------------------------------------------------
+// 2. XML Entities, CDATA, Comments, BOM, Quotes & Custom Attributes
+// ---------------------------------------------------------------------------
+
+test "parse_xml_entities_named_decimal_hex_and_utf8" {
+    let xml: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>News &amp; Views &#8212; &lt;2026&gt; &quot;Pro&quot; &apos;Edit&apos; &#x2605;</title>
+  </head>
+  <body>
+    <outline text='A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos; &#x2014; &#x1F399; Café'
+      description='Line 1&#10;Line 2&#9;Tabbed'
+      xmlUrl="https://feeds.example.org/rss?a=1&amp;b=2"/>
+  </body>
+</opml>
+"""
+    let doc: Opml = parse_opml_str(xml)?
+    let .Some(h) = doc.head else { assert false; return }
+    assert h.title == .Some("News & Views — <2026> \"Pro\" 'Edit' ★")
+    let o: Outline = doc.body.outlines[0u64].clone()
+    assert o.text == "A & B <C> \"D\" 'E' — 🎙 Café"
+    assert o.description == .Some("Line 1\nLine 2\tTabbed")
+    assert o.xml_url == .Some("https://feeds.example.org/rss?a=1&b=2")
+}
+
+test "parse_bom_comments_pis_and_cdata_in_head" {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0xEFu8)
+    bytes.push_byte(0xBBu8)
+    bytes.push_byte(0xBFu8)
+    bytes.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- lead comment -->\r\n")
+    bytes.push_str("<opml version=\"2.0\"><!-- inner --><head>")
+    bytes.push_str("<title><![CDATA[Raw <Title> & More]]><!-- mid -->!</title>")
+    bytes.push_str("<unknownMeta>ignored</unknownMeta>")
+    bytes.push_str("<vertScrollState><!-- x -->42</vertScrollState>")
+    bytes.push_str("</head><body><!-- body comment --><outline text=\"Item\"/></body></opml>")
+
+    let doc: Opml = parse_opml(bytes.view_of())?
+    let .Some(h) = doc.head else { assert false; return }
+    assert h.title == .Some("Raw <Title> & More!")
+    assert h.vert_scroll_state == .Some(42i32)
+    assert doc.body.outlines.len() == 1u64
+    assert doc.body.outlines[0u64].text == "Item"
+
+    // Verify streaming parser handles the exact same BOM + CDATA + comments
+    let sum: OpmlSummary = scan_opml_summary(bytes.view_of(), OpmlLimits.default())?
+    assert sum.version_major == 2u8
+    assert sum.version_minor == 0u8
+    assert sum.has_head
+    assert sum.head_field_count == 2u64
+    assert sum.total_outlines == 1u64
+    assert sum.text_bytes == 4u64
+}
+
+test "parse_bool_aliases_and_custom_attrs_roundtrip" {
+    let xml: str = """
+<opml version="2.0">
+  <head/>
+  <body>
+    <outline text="A" isComment="1" isBreakpoint="0" customRating="5" data-source="import &amp; sync"/>
+    <outline text="B" isComment="YES" isBreakpoint="off"/>
+    <outline text="C" isComment="f" isBreakpoint="t"/>
+  </body>
+</opml>
+"""
+    let doc: Opml = parse_opml_str(xml)?
+    assert doc.body.outlines[0u64].is_comment == .Some(true)
+    assert doc.body.outlines[0u64].is_breakpoint == .Some(false)
+    assert doc.body.outlines[0u64].extra_attrs.len() == 2u64
+    assert doc.body.outlines[0u64].get_extra_attr("customRating") == .Some("5")
+    assert doc.body.outlines[0u64].get_extra_attr("data-source") == .Some("import & sync")
+    assert doc.body.outlines[0u64].get_extra_attr("missing").is_none()
+
+    assert doc.body.outlines[1u64].is_comment == .Some(true)
+    assert doc.body.outlines[1u64].is_breakpoint == .Some(false)
+    assert doc.body.outlines[2u64].is_comment == .Some(false)
+    assert doc.body.outlines[2u64].is_breakpoint == .Some(true)
+
+    let rt: Opml = parse_opml_str(to_xml_pretty(doc))?
+    assert rt == doc
+}
+
+test "outline_set_extra_attr_updates_and_appends" {
+    let o: Outline = Outline.new("Feed")
+    o.set_extra_attr("tag", "v1")
+    o.set_extra_attr("priority", "high")
+    o.set_extra_attr("tag", "v2")
+    assert o.extra_attrs.len() == 2u64
+    assert o.get_extra_attr("tag") == .Some("v2")
+    assert o.get_extra_attr("priority") == .Some("high")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Feed Utilities: flatten_feeds, add_feed, find_by_xml_url, dedup_feeds
+// ---------------------------------------------------------------------------
+
+test "utilities_flatten_find_add_and_dedup_feeds" {
+    let doc: Opml = Opml.with_title("Subscriptions")
+    add_feed(mut doc, "Top Feed", "https://feeds.example.org/top.xml")
+
+    let tech: Outline = Outline.folder("Tech")
+    tech.add_feed("Compilers Weekly", "https://feeds.example.org/compilers.xml")
+    tech.add_feed("Duplicate Top", "https://feeds.example.org/top.xml")
+
+    let archived: Outline = Outline.folder("Archived")
+    archived.is_comment = .Some(true)
+    archived.add_feed("Old Show", "https://feeds.example.org/old.xml")
+    tech.add_child(move archived)
+    doc.add_outline(move tech)
+
+    assert doc.outline_count() == 6u64
+    assert doc.body.outlines[0u64].is_feed()
+    assert !doc.body.outlines[0u64].is_folder()
+    assert doc.body.outlines[1u64].is_folder()
+    assert !doc.body.outlines[1u64].is_feed()
+
+    let flat: Vec<FlattenedFeed> = flatten_feeds(doc)
+    assert flat.len() == 4u64
+    assert flat[0u64].text == "Top Feed"
+    assert flat[0u64].folder_path.is_empty()
+    assert !flat[0u64].is_comment
+    assert flat[0u64].depth == 0u64
+
+    assert flat[1u64].text == "Compilers Weekly"
+    assert flat[1u64].folder_path == ["Tech"]
+    assert flat[1u64].depth == 1u64
+
+    assert flat[3u64].text == "Old Show"
+    assert flat[3u64].folder_path == ["Tech", "Archived"]
+    assert flat[3u64].is_comment
+    assert flat[3u64].depth == 2u64
+
+    let dedup: Vec<FlattenedFeed> = dedup_feeds(doc)
+    assert dedup.len() == 3u64
+    assert dedup[0u64].text == "Top Feed"
+    assert dedup[1u64].text == "Compilers Weekly"
+    assert dedup[2u64].text == "Old Show"
+
+    let found: Option<Outline> = find_by_xml_url(doc, "https://feeds.example.org/old.xml")
+    assert found.is_some()
+    match found {
+        .Some(o) => assert o.text == "Old Show",
+        .None => assert false,
+    }
+    assert find_by_xml_url(doc, "https://feeds.example.org/nope.xml").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Canonical Writer & Round-Trip
+// ---------------------------------------------------------------------------
+
+test "writer_canonical_compact_and_pretty_roundtrip" {
+    let w: OpmlWriter = OpmlWriter.new()
+    w.set_title("Rust & Blood Feeds")
+    w.set_owner("Alex Rivera", "alex@example.org")
+    w.add_feed("Systems Blog", "https://feeds.example.org/systems.xml")
+
+    let grp: Outline = Outline.folder("Podcasts")
+    let ep: Outline = Outline {
+        text: "Low-Level \"Talk\" & More",
+        outline_type: .Some("rss"),
+        title: .Some("Low-Level Talk"),
+        xml_url: .Some("https://feeds.example.org/podcast.xml?a=1&b=2"),
+        html_url: .Some("https://example.org/podcast"),
+        description: .Some("Deep dives <0x00> & benchmarks"),
+        category: .Some("/Tech/Audio"),
+        language: .Some("en"),
+        version: .Some("RSS2"),
+        is_comment: .Some(false),
+        is_breakpoint: .Some(true),
+        extra_attrs: [CustomAttr { name: "x-tier", value: "gold" }],
+    }
+    grp.add_child(move ep)
+    w.add_outline(move grp)
+
+    let compact: str = w.finish()
+    let pretty: str = w.finish_pretty()
+    assert compact.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?><opml version=\"2.0\">")
+    assert pretty.contains("\n  <head>\n")
+    assert pretty.contains("\n  <body>\n")
+
+    let parsed_compact: Opml = parse_opml_str(compact)?
+    let parsed_pretty: Opml = parse_opml_str(pretty)?
+    assert parsed_compact == w.doc
+    assert parsed_pretty == w.doc
+}
+
+test "writer_construction_matches_upstream_style_without_declaration" {
+    let doc: Opml = Opml.with_title("Feeds")
+    doc.add_feed("Blog A", "https://feeds.example.org/a.xml")
+    doc.add_feed("Blog B", "https://feeds.example.org/b.xml")
+    let opts: WriteOptions = WriteOptions { xml_declaration: false, pretty: false, indent_spaces: 2u8 }
+    let xml: str = to_xml_with_options(doc, opts)
+    let expected: str = "<opml version=\"2.0\"><head><title>Feeds</title></head><body><outline text=\"Blog A\" xmlUrl=\"https://feeds.example.org/a.xml\"/><outline text=\"Blog B\" xmlUrl=\"https://feeds.example.org/b.xml\"/></body></opml>"
+    assert xml == expected
+    assert parse_opml_str(xml)? == doc
+}
+
+test "writer_no_head_and_empty_head_distinction" {
+    let no_head: Opml = Opml {
+        version: "2.0",
+        head: .None,
+        body: Body { outlines: [Outline.new("Only")] },
+    }
+    let xml_no_head: str = to_xml(no_head)
+    assert !xml_no_head.contains("<head")
+    let parsed1: Opml = parse_opml_str(xml_no_head)?
+    assert parsed1.head.is_none()
+
+    let empty_head: Opml = Opml {
+        version: "2.0",
+        head: .Some(Head.new()),
+        body: Body { outlines: [Outline.new("Only")] },
+    }
+    let xml_empty_head: str = to_xml(empty_head)
+    assert xml_empty_head.contains("<head/>")
+    let parsed2: Opml = parse_opml_str(xml_empty_head)?
+    assert parsed2.head == .Some(Head.new())
+}
+
+// ---------------------------------------------------------------------------
+// 5. Security, Rejection & Anti-DoS Tests (XXE, Malformed, Depth, Limits)
+// ---------------------------------------------------------------------------
+
+test "reject_xxe_doctype_and_entity_case_insensitive" {
+    let xxe1: str = "<?xml version=\"1.0\"?><!DOCTYPE opml [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><opml version=\"2.0\"><head/><body/></opml>"
+    let r1: Result<Opml, OpmlError> = try parse_opml_str(xxe1)
+    assert r1 == .Err(.XmlDoctypeForbidden)
+
+    let xxe2: str = "<!doctype foo><opml version=\"2.0\"><head/><body><outline text=\"x\"/></body></opml>"
+    let r2: Result<Opml, OpmlError> = try parse_opml_str(xxe2)
+    assert r2 == .Err(.XmlDoctypeForbidden)
+    let s2: Result<OpmlSummary, OpmlError> = try scan_opml_summary(xxe2, OpmlLimits.default())
+    assert s2 == .Err(.XmlDoctypeForbidden)
+
+    let xxe3: str = "<opml version=\"2.0\"><head><!ENTITY a \"b\"></head><body><outline text=\"x\"/></body></opml>"
+    let r3: Result<Opml, OpmlError> = try parse_opml_str(xxe3)
+    assert r3 == .Err(.XmlDoctypeForbidden)
+}
+
+test "reject_invalid_versions_and_missing_version" {
+    let bad1: str = "<opml version=\"invalid\"><head/><body><outline text=\"A\"/></body></opml>"
+    assert (try parse_opml_str(bad1)) == .Err(.UnsupportedVersion { version: "invalid" })
+
+    let bad2: str = "<opml version=\"3.0\"><head/><body><outline text=\"A\"/></body></opml>"
+    assert (try parse_opml_str(bad2)) == .Err(.UnsupportedVersion { version: "3.0" })
+
+    let bad3: str = "<opml><head/><body><outline text=\"A\"/></body></opml>"
+    assert (try parse_opml_str(bad3)) == .Err(.UnsupportedVersion { version: "" })
+
+    let sr: Result<OpmlSummary, OpmlError> = try scan_opml_summary(bad1, OpmlLimits.default())
+    assert sr.is_err()
+}
+
+test "reject_empty_body_by_default_and_allow_when_configured" {
+    let empty1: str = "<opml version=\"2.0\"><head/><body/></opml>"
+    let empty2: str = "<opml version=\"2.0\"><head/><body></body></opml>"
+
+    assert (try parse_opml_str(empty1)) == .Err(.BodyHasNoOutlines)
+    assert (try parse_opml_str(empty2)) == .Err(.BodyHasNoOutlines)
+    assert (try scan_opml_summary(empty1, OpmlLimits.default())) == .Err(.BodyHasNoOutlines)
+    assert (try scan_opml_summary(empty2, OpmlLimits.default())) == .Err(.BodyHasNoOutlines)
+
+    let lenient: OpmlLimits = OpmlLimits { allow_empty_body: true }
+    let doc1: Opml = parse_opml_with_limits(empty1, lenient)?
+    assert doc1.body.outlines.is_empty()
+    let doc2: Opml = parse_opml_with_limits(empty2, lenient)?
+    assert doc2.body.outlines.is_empty()
+    let sum: OpmlSummary = scan_opml_summary(empty1, lenient)?
+    assert sum.total_outlines == 0u64
+}
+
+test "reject_malformed_xml_missing_body_and_tag_mismatch" {
+    assert (try parse_opml_str("{not xml :)")).is_err()
+    assert (try parse_opml_str("")).is_err()
+    assert (try parse_opml_str("<rss version=\"2.0\"/>")) == .Err(.MissingRootOpml)
+    assert (try parse_opml_str("<opml version=\"2.0\"><head/></opml>")) == .Err(.MissingBody)
+    assert (try parse_opml_str("<opml version=\"2.0\"/>")) == .Err(.MissingBody)
+
+    let mismatch: str = "<opml version=\"2.0\"><head><title>A</wrong></head><body><outline text=\"X\"/></body></opml>"
+    let r_mm: Result<Opml, OpmlError> = try parse_opml_str(mismatch)
+    assert r_mm.is_err()
+
+    let unclosed: str = "<opml version=\"2.0\"><head/><body><outline text=\"X\"></body></opml>"
+    assert (try parse_opml_str(unclosed)).is_err()
+    assert (try scan_opml_summary(unclosed, OpmlLimits.default())).is_err()
+
+    let truncated: str = "<opml version=\"2.0\"><body><outline text=\"unterminated"
+    assert (try parse_opml_str(truncated)).is_err()
+    assert (try scan_opml_summary(truncated, OpmlLimits.default())).is_err()
+}
+
+test "reject_invalid_entities_integers_booleans_and_utf8" {
+    assert (try parse_opml_str("<opml version=\"2.0\"><body><outline text=\"&bogus;\"/></body></opml>")).is_err()
+    assert (try parse_opml_str("<opml version=\"2.0\"><body><outline text=\"&#xD800;\"/></body></opml>")).is_err()
+    assert (try parse_opml_str("<opml version=\"2.0\"><body><outline text=\"&#0;\"/></body></opml>")).is_err()
+    assert (try parse_opml_str("<opml version=\"2.0\"><body><outline text=\"&amp\"/></body></opml>")).is_err()
+    assert (try parse_opml_str("<opml version=\"2.0\"><head><windowTop>abc</windowTop></head><body><outline text=\"A\"/></body></opml>")).is_err()
+    assert (try parse_opml_str("<opml version=\"2.0\"><head><windowTop>999999999999</windowTop></head><body><outline text=\"A\"/></body></opml>")).is_err()
+    assert (try parse_opml_str("<opml version=\"2.0\"><body><outline text=\"A\" isComment=\"maybe\"/></body></opml>")).is_err()
+
+    let bad_utf8: [u8; 4] = [0xFFu8, 0xFEu8, 0xFDu8, 0xFCu8]
+    assert (try parse_opml(bad_utf8)) == .Err(.InvalidUtf8)
+    assert (try scan_opml_summary(bad_utf8, OpmlLimits.default())) == .Err(.InvalidUtf8)
+}
+
+test "reject_depth_and_resource_limits_anti_dos" {
+    let deep: str = "<opml version=\"2.0\"><body><outline text=\"1\"><outline text=\"2\"><outline text=\"3\"><outline text=\"4\"><outline text=\"5\"/></outline></outline></outline></outline></body></opml>"
+    let tight_depth: OpmlLimits = OpmlLimits { max_depth: 3u64 }
+    let rd: Result<Opml, OpmlError> = try parse_opml_with_limits(deep, tight_depth)
+    assert rd == .Err(.DepthExceeded { depth: 4u64, limit: 3u64 })
+    let sd: Result<OpmlSummary, OpmlError> = try scan_opml_summary(deep, tight_depth)
+    assert sd == .Err(.DepthExceeded { depth: 4u64, limit: 3u64 })
+
+    let tight_count: OpmlLimits = OpmlLimits { max_outlines: 2u64 }
+    let rc: Result<Opml, OpmlError> = try parse_opml_with_limits(deep, tight_count)
+    assert rc == .Err(.LimitExceeded { kind: "outlines", actual: 3u64, limit: 2u64 })
+    let sc: Result<OpmlSummary, OpmlError> = try scan_opml_summary(deep, tight_count)
+    assert sc == .Err(.LimitExceeded { kind: "outlines", actual: 3u64, limit: 2u64 })
+
+    let many_attrs: str = "<opml version=\"2.0\"><body><outline text=\"a\" title=\"b\" type=\"rss\" xmlUrl=\"u\"/></body></opml>"
+    let tight_attrs: OpmlLimits = OpmlLimits { max_attrs_per_outline: 2u64 }
+    assert (try parse_opml_with_limits(many_attrs, tight_attrs)).is_err()
+    assert (try scan_opml_summary(many_attrs, tight_attrs)).is_err()
+
+    let tight_bytes: OpmlLimits = OpmlLimits { max_input_bytes: 16u64 }
+    assert (try parse_opml_with_limits(deep, tight_bytes)).is_err()
+    assert (try scan_opml_summary(deep, tight_bytes)).is_err()
+}
+
+test "parse_i32_boundaries_min_and_max" {
+    let xml: str = "<opml version=\"2.0\"><head><windowTop>-2147483648</windowTop><windowBottom>2147483647</windowBottom></head><body><outline text=\"ok\"/></body></opml>"
+    let doc: Opml = parse_opml_str(xml)?
+    let .Some(h) = doc.head else { assert false; return }
+    assert h.window_top == .Some(-2_147_483_647i32 - 1i32)
+    assert h.window_bottom == .Some(2_147_483_647i32)
+}
+
+test "expansion_indices_rejects_invalid_tokens" {
+    let h: Head = Head { expansion_state: .Some("1, bad, 3") }
+    assert (try h.expansion_indices()).is_err()
+    let h2: Head = Head { expansion_state: .Some("1,,3") }
+    assert (try h2.expansion_indices()).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 6. Streaming Event Sequence & Functional Fold Verification
+// ---------------------------------------------------------------------------
+
+test "opml_stream_events_order_and_children_counts" {
+    let xml: str = """
+<opml version="2.0">
+  <head>
+    <title>Dir</title>
+    <windowTop>10</windowTop>
+  </head>
+  <body>
+    <outline text="Folder A">
+      <outline text="Feed 1" xmlUrl="https://feeds.example.org/1.xml"/>
+      <outline text="Feed 2" xmlUrl="https://feeds.example.org/2.xml"/>
+    </outline>
+    <outline text="Solo"/>
+  </body>
+</opml>
+"""
+    let stream: OpmlStream = OpmlStream.new(xml, OpmlLimits.default())?
+    let saw_start: bool = false
+    let saw_head_start: bool = false
+    let saw_head_end: bool = false
+    let saw_body_start: bool = false
+    let saw_body_end: bool = false
+    let saw_end: bool = false
+    let end_children: Vec<u64> = []
+    let start_depths: Vec<u64> = []
+
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        match ev {
+            .OpmlStart { version } => {
+                assert std.bytes.eq(version, "2.0")
+                saw_start = true
+            }
+            .HeadStart => { saw_head_start = true }
+            .HeadField { kind, raw, base_offset: _ } => {
+                assert kind == .Title
+                assert std.bytes.eq(raw, "Dir")
+            }
+            .HeadIntField { kind, value } => {
+                assert kind == .WindowTop
+                assert value == 10i32
+            }
+            .HeadEnd => { saw_head_end = true }
+            .BodyStart => { saw_body_start = true }
+            .OutlineStart { depth, attrs_start: _, attrs_end: _, self_closing: _ } => {
+                start_depths.push(depth)
+            }
+            .OutlineEnd { depth: _, children_count } => {
+                end_children.push(children_count)
+            }
+            .BodyEnd => { saw_body_end = true }
+            .OpmlEnd => { saw_end = true }
+        }
+    }
+
+    assert saw_start && saw_head_start && saw_head_end && saw_body_start && saw_body_end && saw_end
+    assert stream.total_outlines() == 4u64
+    assert start_depths == [0u64, 1u64, 1u64, 0u64]
+    // Feed 1 (0), Feed 2 (0), Folder A (2), Solo (0)
+    assert end_children == [0u64, 0u64, 2u64, 0u64]
+}
+
+test "fold_opml_stream_counts_nodes_and_folders" {
+    let xml: str = "<opml version=\"2.0\"><head><title>X</title></head><body><outline text=\"F\"><outline text=\"A\"/><outline text=\"B\"/></outline><outline text=\"C\"/></body></opml>"
+    let counts: (u64, u64) = fold_opml_stream(xml, OpmlLimits.default(), (0u64, 0u64)) { acc, ev =>
+        match ev {
+            .OutlineStart { .. } => (acc.0 + 1u64, acc.1),
+            .OutlineEnd { depth: _, children_count } => {
+                if children_count > 0u64 { (acc.0, acc.1 + 1u64) } else { acc }
+            }
+            _ => acc,
+        }
+    }?
+    assert counts.0 == 4u64
+    assert counts.1 == 1u64
+}
+
+test "parse_upstream_spec_samples_category_places_states_and_subscriptions" {
+    let cat_xml: str = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\r\n<opml version=\"2.0\">\r\n  <head>\r\n    <title>Illustrating the category attribute</title>\r\n    <dateCreated>Mon, 31 Oct 2005 19:23:00 GMT</dateCreated>\r\n  </head>\r\n  <body>\r\n    <outline text=\"Example headline\" category=\"/Philosophy/Sports/Team,/Tourism/City\" created=\"Mon, 31 Oct 2005 18:21:33 GMT\"/>\r\n  </body>\r\n</opml>"
+    let cat_doc: Opml = parse_opml_str(cat_xml)?
+    assert cat_doc.body.outlines[0u64].category == .Some("/Philosophy/Sports/Team,/Tourism/City")
+
+    let places_xml: str = "<opml version=\"2.0\"><head><title>placesLived.opml</title><expansionState>1, 2, 5, 10, 13, 15</expansionState></head><body><outline text=\"Places\"><outline text=\"Boston\"><outline text=\"Cambridge\"/><outline text=\"West Newton\"/></outline><outline text=\"Florida\" type=\"include\" url=\"https://example.org/florida.opml\"/></outline></body></opml>"
+    let places_doc: Opml = parse_opml_str(places_xml)?
+    assert places_doc.outline_count() == 5u64
+    assert places_doc.max_depth() == 3u64
+    let .Some(ph) = places_doc.head else { assert false; return }
+    assert ph.expansion_indices()? == [1u64, 2u64, 5u64, 10u64, 13u64, 15u64]
+
+    let states_xml: str = "<opml version=\"2.0\"><head><title>states.opml</title></head><body><outline text=\"United States\"><outline text=\"Far West\"><outline text=\"Alaska\"/><outline text=\"California\"/></outline><outline text=\"Midwest\"><outline text=\"Illinois\"/></outline></outline></body></opml>"
+    let states_doc: Opml = parse_opml_str(states_xml)?
+    assert states_doc.outline_count() == 6u64
+
+    let subs_xml: str = "<opml version=\"2.0\"><head><title>mySubscriptions.opml</title><expansionState></expansionState></head><body><outline text=\"Tech News &gt; Daily\" description=\"Breaking &amp; analysis.\" htmlUrl=\"https://example.org/news\" language=\"en\" title=\"Tech News &gt; Daily\" type=\"rss\" version=\"RSS2\" xmlUrl=\"https://feeds.example.org/news.xml\"/><outline text=\"Empty Desc\" description=\"\" htmlUrl=\"https://example.org/empty\" language=\"unknown\" title=\"Empty Desc\" type=\"rss\" version=\"RSS\" xmlUrl=\"https://feeds.example.org/empty.xml\"/></body></opml>"
+    let subs_doc: Opml = parse_opml_str(subs_xml)?
+    assert subs_doc.body.outlines.len() == 2u64
+    assert subs_doc.body.outlines[0u64].text == "Tech News > Daily"
+    assert subs_doc.body.outlines[0u64].description == .Some("Breaking & analysis.")
+    assert subs_doc.body.outlines[1u64].description == .Some("")
+}
+
+test "parse_single_quoted_attrs_and_whitespace_variations" {
+    let xml: str = "<opml version = '2.0' >\r\n  <head>\r\n    <title>Single Quotes</title>\r\n  </head>\r\n  <body>\r\n    <outline text = 'It&apos;s &quot;fine&quot;' type = 'rss' xmlUrl = 'https://feeds.example.org/sq.xml' />\r\n  </body>\r\n</opml>"
+    let doc: Opml = parse_opml_str(xml)?
+    assert doc.version == "2.0"
+    assert doc.body.outlines[0u64].text == "It's \"fine\""
+    assert doc.body.outlines[0u64].xml_url == .Some("https://feeds.example.org/sq.xml")
+    let sum: OpmlSummary = scan_opml_summary(xml, OpmlLimits.default())?
+    assert sum.total_outlines == 1u64
+    assert sum.feed_count == 1u64
+}
+
+test "parse_skips_unknown_elements_in_opml_head_body_and_outline" {
+    let xml: str = """
+<opml version="2.0">
+  <customTop><nested a="1"/></customTop>
+  <head>
+    <title>Known Title</title>
+    <customHeadMeta>ignored</customHeadMeta>
+    <customSelfClose/>
+  </head>
+  <body>
+    <ignoredBodyChild><inner/></ignoredBodyChild>
+    <outline text="Folder">
+      <vendorExtension>skip me</vendorExtension>
+      <outline text="Child" xmlUrl="https://feeds.example.org/c.xml"/>
+    </outline>
+  </body>
+</opml>
+"""
+    let doc: Opml = parse_opml_str(xml)?
+    let .Some(h) = doc.head else { assert false; return }
+    assert h.title == .Some("Known Title")
+    assert doc.outline_count() == 2u64
+    assert doc.body.outlines[0u64].outlines[0u64].text == "Child"
+
+    let sum: OpmlSummary = scan_opml_summary(xml, OpmlLimits.default())?
+    assert sum.total_outlines == 2u64
+    assert sum.head_field_count == 1u64
+}
+
+test "writer_from_opml_write_into_and_version_setting" {
+    let doc: Opml = Opml.new()
+    doc.add_feed("Feed One", "https://feeds.example.org/1.xml")
+    let w: OpmlWriter = OpmlWriter.from_opml(move doc)
+    w.set_version("1.0")
+    w.set_head(Head {
+        title: .Some("Archive"),
+        window_top: .Some(10i32),
+        window_bottom: .Some(500i32),
+    })
+    w.set_options(WriteOptions { xml_declaration: true, pretty: true, indent_spaces: 4u8 })
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    w.write_into(mut buf)
+    let xml: str = buf.to_str() ?? ""
+    assert xml.contains("    <head>\n")
+    assert xml.contains("        <title>Archive</title>\n")
+    let rt: Opml = parse_opml_str(xml)?
+    assert rt == w.doc
+}
+
+test "flatten_feeds_folder_without_text_uses_title_fallback" {
+    let xml: str = "<opml version=\"1.0\"><head/><body><outline title=\"FolderTitle\"><outline text=\"Feed\" xmlUrl=\"https://feeds.example.org/x.xml\"/></outline></body></opml>"
+    let doc: Opml = parse_opml_str(xml)?
+    let flat: Vec<FlattenedFeed> = flatten_feeds(doc)
+    assert flat.len() == 1u64
+    assert flat[0u64].folder_path == ["FolderTitle"]
+    assert flat[0u64].depth == 1u64
+}
+
+test "escape_xml_attr_preserves_multiline_tabs_and_cr_roundtrip" {
+    let doc: Opml = Opml.with_title("Escapes")
+    let o: Outline = Outline {
+        text: "Line1\nLine2\tTab\rCR & < > \" '",
+        description: .Some("A\nB\tC"),
+    }
+    doc.add_outline(move o)
+    let xml: str = to_xml(doc)
+    assert xml.contains("&#10;")
+    assert xml.contains("&#9;")
+    assert xml.contains("&#13;")
+    let rt: Opml = parse_opml_str(xml)?
+    assert rt == doc
+}

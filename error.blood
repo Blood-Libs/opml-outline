@@ -1,0 +1,59 @@
+/// Error types and defensive resource limits for `opml_outline`.
+namespace opml_outline
+
+/// Maximum nesting depth tracked by the fixed-stack zero-allocation [[OpmlStream]].
+pub const STREAM_MAX_DEPTH: u64 = 128u64
+
+/// Errors produced when parsing, validating, or streaming OPML 1.0/1.1/2.0 documents.
+@derive(Eq, Show)
+pub enum OpmlError {
+    /// Input byte slice is not valid UTF-8.
+    InvalidUtf8
+    /// Input XML contains a `<!DOCTYPE` or `<!ENTITY` declaration (rejected to prevent XXE).
+    XmlDoctypeForbidden
+    /// XML syntax error at byte `offset`.
+    XmlMalformed { offset: u64 }
+    /// Unexpected end of XML input before closing tag, quote, or delimiter.
+    XmlUnexpectedEof
+    /// Closing XML tag did not match the currently open element at byte `offset`.
+    XmlTagMismatch { offset: u64 }
+    /// Invalid or unrecognized XML entity or numeric character reference at byte `offset`.
+    XmlInvalidEntity { offset: u64 }
+    /// Root element is missing or not `<opml>`.
+    MissingRootOpml
+    /// Required `<body>` element is missing from `<opml>`.
+    MissingBody
+    /// OPML `version` attribute is missing or not one of `"1.0"`, `"1.1"`, or `"2.0"`.
+    UnsupportedVersion { version: str }
+    /// `<body>` contains zero `<outline>` elements (forbidden by the OPML 2.0 specification).
+    BodyHasNoOutlines
+    /// Integer `<head>` element (`vertScrollState`, `windowTop/Left/Bottom/Right`) or
+    /// `expansionState` entry could not be parsed as an integer at byte `offset`.
+    InvalidInteger { field: str, offset: u64 }
+    /// Boolean attribute (`isComment` or `isBreakpoint`) had an unrecognized value at byte `offset`.
+    InvalidBool { attr: str, offset: u64 }
+    /// XML or `<outline>` nesting depth exceeded `limits.max_depth`.
+    DepthExceeded { depth: u64, limit: u64 }
+    /// Input bytes, outline count, or attribute count exceeded [[OpmlLimits]].
+    LimitExceeded { kind: str, actual: u64, limit: u64 }
+}
+
+/// Defensive resource limits enforced across both DOM parsing and zero-allocation streaming.
+@derive(Copy, Eq, Show)
+pub struct OpmlLimits {
+    /// Maximum OPML document size in bytes (default: 64 MiB).
+    pub max_input_bytes: u64 = 67_108_864u64
+    /// Maximum `<outline>` / XML nesting depth (default: 64; anti-DoS stack guard).
+    pub max_depth: u64 = 64u64
+    /// Maximum total `<outline>` elements across the document (default: 500,000).
+    pub max_outlines: u64 = 500_000u64
+    /// Maximum attributes allowed on a single `<outline>` element (default: 128).
+    pub max_attrs_per_outline: u64 = 128u64
+    /// Whether to accept a `<body>` with zero `<outline>` children (default: `false`, per OPML 2.0 spec).
+    pub allow_empty_body: bool = false
+}
+
+/// Returns the default defensive [[OpmlLimits]].
+pub fn OpmlLimits.default() -> OpmlLimits {
+    OpmlLimits {}
+}

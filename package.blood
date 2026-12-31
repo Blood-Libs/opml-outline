@@ -1,0 +1,21 @@
+/// `opml_outline`: pure-Blood codec for the **OPML 1.0, 1.1 & 2.0 (Outline Processor
+/// Markup Language)** standard over `[u8]` and `str`.
+///
+/// Implements the complete OPML data model (`Opml`, `Head` with all 13 metadata fields,
+/// `Body`, recursive `Outline` with all 13 standard attributes plus `extra_attrs`),
+/// defensive resource limits (`OpmlLimits`, anti-DoS depth/count caps, unconditional
+/// `<!DOCTYPE`/`<!ENTITY` XXE rejection), a specialized DOM-less streaming XML parser
+/// over `[u8]` using `std.bytes.find_byte`, a strictly zero-allocation pull-based
+/// streaming parser and summary scanner (`OpmlStream`, `scan_opml_summary`,
+/// `fold_opml_stream` proven under `@budget(max_heap_allocs: 0)`), feed utilities
+/// (`flatten_feeds`, `add_feed`, `find_by_xml_url`, `dedup_feeds`), and a canonical
+/// XML writer (`OpmlWriter`, `to_xml`, `to_xml_pretty`) with full round-trip fidelity.
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies — compatible
+/// with native LLVM targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "opml_outline"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

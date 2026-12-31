@@ -1,0 +1,604 @@
+/// Strict `@budget(max_heap_allocs: 0)` proofs for `scan_opml_summary`, `OpmlStream`,
+/// `fold_opml_stream`, and full DFS FNV-1a streaming fold parity against the DOM parser,
+/// plus `std.Tape` property round-trip tests and mutation-fuzzing zero-trap tests.
+namespace opml_outline
+
+// ---------------------------------------------------------------------------
+// 1. Zero-Allocation FNV-1a Streaming Fold Helper (shared by budget proofs)
+// ---------------------------------------------------------------------------
+
+priv const TEST_FNV_PRIME: u64 = 0x0100_0000_01b3u64
+priv const TEST_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * TEST_FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * TEST_FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fnv_fold_bytes(fnv_mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_fold_opt_str(h0: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => fnv_fold_str(fnv_mix(h0, 1u64), s),
+        .None => fnv_mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_fold_opt_i32(h0: u64, opt: Option<i32>) -> u64 {
+    match opt {
+        .Some(v) => fnv_mix(fnv_mix(h0, 1u64), v.to_u32().to_u64()),
+        .None => fnv_mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_fold_opt_bool(h0: u64, opt: Option<bool>) -> u64 {
+    match opt {
+        .Some(v) => fnv_mix(h0, if v { 2u64 } else { 1u64 }),
+        .None => fnv_mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fnv_fold_xml_attr_zero_alloc(h0: u64, raw: [u8], base_offset: u64) -> u64 fails { OpmlError } {
+    let dec_len: u64 = decoded_xml_bytes_len(raw, base_offset)?
+    let h: u64 = fnv_mix(h0, dec_len)
+    let pos: u64 = 0u64
+    loop {
+        let .Some(seg) = next_decoded_segment(raw, mut pos, base_offset)? else { break }
+        match seg {
+            .Slice(sl) => { h = fnv_fold_bytes(h, sl) }
+            .Char { b0, b1, b2, b3, len } => {
+                h = (h ^ b0.to_u64()) * TEST_FNV_PRIME
+                if len >= 2u8 { h = (h ^ b1.to_u64()) * TEST_FNV_PRIME }
+                if len >= 3u8 { h = (h ^ b2.to_u64()) * TEST_FNV_PRIME }
+                if len >= 4u8 { h = (h ^ b3.to_u64()) * TEST_FNV_PRIME }
+            }
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv_fold_opt_xml_attr_zero_alloc(h0: u64, opt: Option<[u8]>, base_offset: u64) -> u64 fails { OpmlError } {
+    match opt {
+        .Some(raw) => fnv_fold_xml_attr_zero_alloc(fnv_mix(h0, 1u64), raw, base_offset)?,
+        .None => fnv_mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fnv_fold_opt_elem_zero_alloc(h0: u64, opt: Option<[u8]>, base_offset: u64) -> u64 fails { OpmlError } {
+    let .Some(raw) = opt else {
+        return fnv_mix(h0, 0u64)
+    }
+    let dec_len: u64 = decoded_element_content_len(raw, base_offset)?
+    let h: u64 = fnv_mix(fnv_mix(h0, 1u64), dec_len)
+    let pos: u64 = 0u64
+    loop {
+        let .Some(seg) = next_element_decoded_segment(raw, mut pos, base_offset)? else { break }
+        match seg {
+            .Slice(sl) => { h = fnv_fold_bytes(h, sl) }
+            .Char { b0, b1, b2, b3, len } => {
+                h = (h ^ b0.to_u64()) * TEST_FNV_PRIME
+                if len >= 2u8 { h = (h ^ b1.to_u64()) * TEST_FNV_PRIME }
+                if len >= 3u8 { h = (h ^ b2.to_u64()) * TEST_FNV_PRIME }
+                if len >= 4u8 { h = (h ^ b3.to_u64()) * TEST_FNV_PRIME }
+            }
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv_fold_head_view_zero_alloc(h0: u64, hv: HeadView) -> u64 fails { OpmlError } {
+    if !hv.present {
+        return fnv_mix(h0, 0u64)
+    }
+    let h: u64 = fnv_mix(h0, 1u64)
+    h = fnv_fold_opt_elem_zero_alloc(h, hv.title, hv.title_offset)?
+    h = fnv_fold_opt_elem_zero_alloc(h, hv.date_created, hv.date_created_offset)?
+    h = fnv_fold_opt_elem_zero_alloc(h, hv.date_modified, hv.date_modified_offset)?
+    h = fnv_fold_opt_elem_zero_alloc(h, hv.owner_name, hv.owner_name_offset)?
+    h = fnv_fold_opt_elem_zero_alloc(h, hv.owner_email, hv.owner_email_offset)?
+    h = fnv_fold_opt_elem_zero_alloc(h, hv.owner_id, hv.owner_id_offset)?
+    h = fnv_fold_opt_elem_zero_alloc(h, hv.docs, hv.docs_offset)?
+    h = fnv_fold_opt_elem_zero_alloc(h, hv.expansion_state, hv.expansion_state_offset)?
+    h = fnv_fold_opt_i32(h, hv.vert_scroll_state)
+    h = fnv_fold_opt_i32(h, hv.window_top)
+    h = fnv_fold_opt_i32(h, hv.window_left)
+    h = fnv_fold_opt_i32(h, hv.window_bottom)
+    fnv_fold_opt_i32(h, hv.window_right)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_fnv(xml: [u8]) -> u64 fails { OpmlError } {
+    let limits: OpmlLimits = OpmlLimits.default()
+    let stream: OpmlStream = OpmlStream.new(xml, limits)?
+    let h: u64 = TEST_FNV_OFFSET
+    let hv: HeadView = HeadView.new()
+    let head_folded: bool = false
+    let total_outlines: u64 = 0u64
+
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        match ev {
+            .OpmlStart { version } => {
+                h = fnv_fold_bytes(fnv_mix(h, version.len()), version)
+            }
+            .HeadStart => { hv.present = true }
+            .HeadField { kind, raw, base_offset } => {
+                hv.apply_field(kind, raw, base_offset)
+            }
+            .HeadIntField { kind, value } => {
+                hv.apply_int_field(kind, value)
+            }
+            .HeadEnd => {
+                h = fnv_fold_head_view_zero_alloc(h, hv)?
+                head_folded = true
+            }
+            .BodyStart => {
+                if !head_folded {
+                    h = fnv_mix(h, 0u64)
+                    head_folded = true
+                }
+            }
+            .OutlineStart { depth, attrs_start, attrs_end, self_closing: _ } => {
+                total_outlines += 1u64
+                let a: OutlineAttrsView = parse_outline_attrs_view(xml, attrs_start, attrs_end, limits)?
+                h = fnv_mix(h, 0x1001u64)
+                h = fnv_mix(h, depth)
+                h = fnv_fold_xml_attr_zero_alloc(h, a.text, a.text_offset)?
+                h = fnv_fold_opt_xml_attr_zero_alloc(h, a.outline_type, a.outline_type_offset)?
+                h = fnv_fold_opt_xml_attr_zero_alloc(h, a.title, a.title_offset)?
+                h = fnv_fold_opt_xml_attr_zero_alloc(h, a.xml_url, a.xml_url_offset)?
+                h = fnv_fold_opt_xml_attr_zero_alloc(h, a.html_url, a.html_url_offset)?
+                h = fnv_fold_opt_xml_attr_zero_alloc(h, a.description, a.description_offset)?
+                h = fnv_fold_opt_xml_attr_zero_alloc(h, a.category, a.category_offset)?
+                h = fnv_fold_opt_xml_attr_zero_alloc(h, a.language, a.language_offset)?
+                h = fnv_fold_opt_bool(h, a.is_comment)
+                h = fnv_fold_opt_bool(h, a.is_breakpoint)
+            }
+            .OutlineEnd { depth: _, children_count } => {
+                h = fnv_mix(h, 0x1002u64)
+                h = fnv_mix(h, children_count)
+            }
+            .BodyEnd | .OpmlEnd => {}
+        }
+    }
+    fnv_mix(h, total_outlines)
+}
+
+@overflow(wrap)
+priv fn dom_fold_outline_fnv(h0: u64, o: Outline, depth: u64, mut total: u64) -> u64 {
+    total += 1u64
+    let h: u64 = fnv_mix(h0, 0x1001u64)
+    h = fnv_mix(h, depth)
+    h = fnv_fold_str(h, o.text)
+    h = fnv_fold_opt_str(h, o.outline_type)
+    h = fnv_fold_opt_str(h, o.title)
+    h = fnv_fold_opt_str(h, o.xml_url)
+    h = fnv_fold_opt_str(h, o.html_url)
+    h = fnv_fold_opt_str(h, o.description)
+    h = fnv_fold_opt_str(h, o.category)
+    h = fnv_fold_opt_str(h, o.language)
+    h = fnv_fold_opt_bool(h, o.is_comment)
+    h = fnv_fold_opt_bool(h, o.is_breakpoint)
+    let i: u64 = 0u64
+    let n: u64 = o.outlines.len()
+    while i < n {
+        h = dom_fold_outline_fnv(h, o.outlines[i], depth + 1u64, mut total)
+        i += 1u64
+    }
+    h = fnv_mix(h, 0x1002u64)
+    fnv_mix(h, n)
+}
+
+@overflow(wrap)
+priv fn dom_fnv(doc: Opml) -> u64 {
+    let h: u64 = fnv_fold_str(TEST_FNV_OFFSET, doc.version)
+    match doc.head {
+        .Some(head) => {
+            h = fnv_mix(h, 1u64)
+            h = fnv_fold_opt_str(h, head.title)
+            h = fnv_fold_opt_str(h, head.date_created)
+            h = fnv_fold_opt_str(h, head.date_modified)
+            h = fnv_fold_opt_str(h, head.owner_name)
+            h = fnv_fold_opt_str(h, head.owner_email)
+            h = fnv_fold_opt_str(h, head.owner_id)
+            h = fnv_fold_opt_str(h, head.docs)
+            h = fnv_fold_opt_str(h, head.expansion_state)
+            h = fnv_fold_opt_i32(h, head.vert_scroll_state)
+            h = fnv_fold_opt_i32(h, head.window_top)
+            h = fnv_fold_opt_i32(h, head.window_left)
+            h = fnv_fold_opt_i32(h, head.window_bottom)
+            h = fnv_fold_opt_i32(h, head.window_right)
+        }
+        .None => {
+            h = fnv_mix(h, 0u64)
+        }
+    }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = doc.body.outlines.len()
+    while i < n {
+        h = dom_fold_outline_fnv(h, doc.body.outlines[i], 0u64, mut total)
+        i += 1u64
+    }
+    fnv_mix(h, total)
+}
+
+// ---------------------------------------------------------------------------
+// 2. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_summary_call(xml: [u8]) -> OpmlSummary fails { OpmlError } {
+    scan_opml_summary(xml, OpmlLimits.default())?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_fold_call(xml: [u8]) -> u64 fails { OpmlError } {
+    fold_opml_stream(xml, OpmlLimits.default(), 0u64) { acc, ev =>
+        match ev {
+            .OutlineStart { .. } => acc + 1u64,
+            _ => acc,
+        }
+    }?
+}
+
+test "budget_zero_alloc_scan_opml_summary" {
+    let xml: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>Podcasts &amp; Tech &#x2605;</title>
+    <ownerName>Editor</ownerName>
+    <vertScrollState>3</vertScrollState>
+    <windowTop>40</windowTop>
+  </head>
+  <body>
+    <outline text="Tech" title="Tech">
+      <outline text="Systems &amp; Rust" type="rss" xmlUrl="https://feeds.example.org/sys.xml" isComment="false"/>
+      <outline text="Compilers &quot;Weekly&quot;" type="atom" xmlUrl="https://feeds.example.org/comp.xml" isBreakpoint="true"/>
+    </outline>
+    <outline text="Archived" isComment="true">
+      <outline text="Legacy" xmlUrl="https://feeds.example.org/old.xml"/>
+    </outline>
+  </body>
+</opml>
+"""
+    let sum: OpmlSummary = zero_alloc_summary_call(xml)?
+    assert sum.version_major == 2u8
+    assert sum.version_minor == 0u8
+    assert sum.has_head
+    assert sum.head_field_count == 4u64
+    assert sum.top_outline_count == 2u64
+    assert sum.total_outlines == 5u64
+    assert sum.feed_count == 3u64
+    assert sum.folder_count == 2u64
+    assert sum.comment_count == 1u64
+    assert sum.breakpoint_count == 1u64
+    assert sum.max_depth == 2u64
+    // "Tech"(4) + "Systems & Rust"(14) + "Compilers \"Weekly\""(18) + "Archived"(8) + "Legacy"(6) = 50
+    assert sum.text_bytes == 50u64
+}
+
+test "budget_zero_alloc_fold_opml_stream_and_fnv_parity" {
+    let xml: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>Directory &amp; Catalog <![CDATA[<2026>]]></title>
+    <dateCreated>Mon, 01 Jan 2024 00:00:00 GMT</dateCreated>
+    <dateModified>Tue, 02 Jan 2024 00:00:00 GMT</dateModified>
+    <ownerName>Curator</ownerName>
+    <ownerEmail>curator@example.org</ownerEmail>
+    <ownerId>https://example.org/curator</ownerId>
+    <docs>http://opml.org/spec2.opml</docs>
+    <expansionState>1, 3</expansionState>
+    <vertScrollState>2</vertScrollState>
+    <windowTop>10</windowTop>
+    <windowLeft>-5</windowLeft>
+    <windowBottom>720</windowBottom>
+    <windowRight>1280</windowRight>
+  </head>
+  <body>
+    <outline text="Audio &amp; Podcasts" category="/Audio">
+      <outline text="Engineering &#x2014; Deep Dive"
+        type="rss"
+        title="Engineering — Deep Dive"
+        xmlUrl="https://feeds.example.org/eng.xml?v=1&amp;fmt=rss"
+        htmlUrl="https://example.org/eng"
+        description="Talks &quot;unfiltered&quot; &amp; practical"
+        category="/Audio/Tech"
+        language="en-US"
+        isComment="false"
+        isBreakpoint="true"/>
+    </outline>
+    <outline text="Notes" isComment="true"/>
+  </body>
+</opml>
+"""
+    let n: u64 = zero_alloc_fold_call(xml)?
+    assert n == 3u64
+
+    let stream_hash: u64 = zero_alloc_stream_fnv(xml)?
+    let dom: Opml = parse_opml_str(xml)?
+    let dom_hash: u64 = dom_fnv(dom)
+    assert stream_hash == dom_hash
+}
+
+test "budget_zero_alloc_large_generated_opml_over_128kib" {
+    let w: OpmlWriter = OpmlWriter.new()
+    w.set_title("Large Directory & Benchmark Proof")
+    w.set_owner("Directory Bot", "editor@example.org")
+    let g: u64 = 0u64
+    while g < 20u64 {
+        let folder: Outline = Outline.folder("Category $g & Group")
+        let k: u64 = 0u64
+        while k < 25u64 {
+            let feed: Outline = Outline {
+                text: "Podcast $g-$k &amp; Engineering \"Notes\"",
+                outline_type: .Some("rss"),
+                title: .Some("Podcast $g-$k"),
+                xml_url: .Some("https://feeds.example.org/cat-$g/show-$k/feed.xml?v=2&mode=full"),
+                html_url: .Some("https://example.org/cat-$g/show-$k"),
+                description: .Some("Weekly discussion on compilers, kernels & systems engineering #$k."),
+                category: .Some("/Tech/Cat$g"),
+                language: .Some("en-US"),
+                version: .Some("RSS2"),
+            }
+            folder.add_child(move feed)
+            k += 1u64
+        }
+        w.add_outline(move folder)
+        g += 1u64
+    }
+    let big_xml: str = w.finish_pretty()
+    assert big_xml.len() > 128_000u64
+
+    let sum: OpmlSummary = zero_alloc_summary_call(big_xml)?
+    assert sum.total_outlines == 520u64
+    assert sum.feed_count == 500u64
+    assert sum.folder_count == 20u64
+    assert sum.max_depth == 2u64
+
+    let h_stream: u64 = zero_alloc_stream_fnv(big_xml)?
+    let h_dom: u64 = dom_fnv(parse_opml_str(big_xml)?)
+    assert h_stream == h_dom
+}
+
+test "budget_zero_alloc_head_absent_and_opml_1_0" {
+    let xml: str = "<opml version=\"1.0\"><body><outline title=\"Only Title\" xmlUrl=\"https://feeds.example.org/1.xml\"/></body></opml>"
+    let sum: OpmlSummary = zero_alloc_summary_call(xml)?
+    assert sum.version_major == 1u8
+    assert sum.version_minor == 0u8
+    assert !sum.has_head
+    assert sum.total_outlines == 1u64
+    assert sum.feed_count == 1u64
+    assert sum.text_bytes == 0u64
+
+    let h_stream: u64 = zero_alloc_stream_fnv(xml)?
+    let h_dom: u64 = dom_fnv(parse_opml_str(xml)?)
+    assert h_stream == h_dom
+}
+
+// ---------------------------------------------------------------------------
+// 3. std.Tape Property Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+priv fn gen_tape_text(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len) + 1u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let k: u64 = t.pick(14u64)
+        if k == 0u64 { b.push_byte('&') }
+        else if k == 1u64 { b.push_byte('<') }
+        else if k == 2u64 { b.push_byte('>') }
+        else if k == 3u64 { b.push_byte('"') }
+        else if k == 4u64 { b.push_byte('\'') }
+        else if k == 5u64 { b.push_byte(' ') }
+        else { b.push_byte((97u64 + (k - 6u64)).to_u8()) }
+        i += 1u64
+    }
+    b.to_str() ?? "x"
+}
+
+priv fn gen_tape_outline(mut t: std.Tape, depth: u64) -> Outline {
+    let o: Outline = Outline {
+        text: gen_tape_text(mut t, 14u64),
+        outline_type: if t.pick(2u64) == 1u64 { .Some("rss") } else { .None },
+        is_comment: match t.pick(3u64) { 1u64 => .Some(true), 2u64 => .Some(false), _ => .None },
+        is_breakpoint: match t.pick(3u64) { 1u64 => .Some(true), 2u64 => .Some(false), _ => .None },
+        title: if t.pick(2u64) == 1u64 { .Some(gen_tape_text(mut t, 10u64)) } else { .None },
+        xml_url: if t.pick(2u64) == 1u64 { .Some("https://feeds.example.org/f?a=1&b=2") } else { .None },
+        html_url: if t.pick(2u64) == 1u64 { .Some("https://example.org/site") } else { .None },
+        description: if t.pick(2u64) == 1u64 { .Some(gen_tape_text(mut t, 12u64)) } else { .None },
+        category: if t.pick(2u64) == 1u64 { .Some("/Tech/News") } else { .None },
+        language: if t.pick(2u64) == 1u64 { .Some("en") } else { .None },
+    }
+    if t.pick(3u64) == 0u64 {
+        o.set_extra_attr("x-note", gen_tape_text(mut t, 8u64))
+    }
+    if depth < 3u64 {
+        let nc: u64 = t.pick(3u64)
+        let i: u64 = 0u64
+        while i < nc {
+            o.add_child(gen_tape_outline(mut t, depth + 1u64))
+            i += 1u64
+        }
+    }
+    o
+}
+
+test "prop_random_opml_roundtrip_and_zero_alloc_stream_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ver: str = match t.pick(3u64) {
+        0u64 => "1.0",
+        1u64 => "1.1",
+        _ => "2.0",
+    }
+    let has_head: bool = t.pick(3u64) != 0u64
+    let head_opt: Option<Head> = if has_head {
+        let h: Head = Head {
+            title: if t.pick(2u64) == 1u64 { .Some(gen_tape_text(mut t, 14u64)) } else { .None },
+            owner_name: if t.pick(2u64) == 1u64 { .Some(gen_tape_text(mut t, 10u64)) } else { .None },
+            owner_email: if t.pick(2u64) == 1u64 { .Some("editor@example.org") } else { .None },
+            docs: if t.pick(2u64) == 1u64 { .Some("http://opml.org/spec2.opml") } else { .None },
+            expansion_state: if t.pick(2u64) == 1u64 { .Some("1, 2") } else { .None },
+            vert_scroll_state: if t.pick(2u64) == 1u64 { .Some(t.pick(50u64).to_i32()) } else { .None },
+            window_top: if t.pick(2u64) == 1u64 { .Some(t.pick(400u64).to_i32() - 100i32) } else { .None },
+        }
+        .Some(move h)
+    } else {
+        .None
+    }
+
+    let doc: Opml = Opml { version: ver, head: move head_opt, body: Body.new() }
+    let top_n: u64 = t.pick(4u64) + 1u64
+    let i: u64 = 0u64
+    while i < top_n {
+        doc.add_outline(gen_tape_outline(mut t, 0u64))
+        i += 1u64
+    }
+
+    let compact: str = to_xml(doc)
+    let pretty: str = to_xml_pretty(doc)
+
+    let rt_compact: Opml = parse_opml_str(compact)?
+    let rt_pretty: Opml = parse_opml_str(pretty)?
+    assert rt_compact == doc
+    assert rt_pretty == doc
+
+    // Zero-alloc streaming hash & summary must match DOM identically
+    let h_dom: u64 = dom_fnv(doc)
+    let h_s1: u64 = zero_alloc_stream_fnv(compact)?
+    let h_s2: u64 = zero_alloc_stream_fnv(pretty)?
+    assert h_s1 == h_dom
+    assert h_s2 == h_dom
+
+    let sum: OpmlSummary = zero_alloc_summary_call(pretty)?
+    assert sum.total_outlines == doc.outline_count()
+    assert sum.max_depth == doc.max_depth()
+    assert sum.top_outline_count == top_n
+}
+
+test "prop_xml_escape_unescape_and_segment_stream_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: str = gen_tape_text(mut t, 32u64)
+    let escaped: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rb: [u8] = raw
+    escape_xml_attr_into(rb, mut escaped)
+
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dec: str = unescape_xml_to_str(escaped.view_of(), 0u64, mut scratch)?
+    assert dec == raw
+    assert decoded_xml_bytes_len(escaped.view_of(), 0u64)? == raw.len()
+
+    let rebuilt: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    loop {
+        let .Some(seg) = next_decoded_segment(escaped.view_of(), mut pos, 0u64)? else { break }
+        match seg {
+            .Slice(sl) => rebuilt.push_bytes(sl),
+            .Char { b0, b1, b2, b3, len } => {
+                rebuilt.push_byte(b0)
+                if len >= 2u8 { rebuilt.push_byte(b1) }
+                if len >= 3u8 { rebuilt.push_byte(b2) }
+                if len >= 4u8 { rebuilt.push_byte(b3) }
+            }
+        }
+    }
+    assert (rebuilt.to_str() ?? "") == raw
+}
+
+// ---------------------------------------------------------------------------
+// 4. Mutation-Fuzzing Zero-Trap Tests
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(256u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let tight: OpmlLimits = OpmlLimits {
+        max_input_bytes: 4096u64,
+        max_depth: 16u64,
+        max_outlines: 128u64,
+        max_attrs_per_outline: 32u64,
+    }
+    let r1: Result<Opml, OpmlError> = try parse_opml_with_limits(buf.view_of(), tight)
+    let r2: Result<OpmlSummary, OpmlError> = try scan_opml_summary(buf.view_of(), tight)
+    assert r1.is_ok() || r1.is_err()
+    assert r2.is_ok() || r2.is_err()
+}
+
+test "fuzz_mutated_valid_opml_never_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: OpmlWriter = OpmlWriter.new()
+    w.set_title("Fuzz Seed")
+    let f: Outline = Outline.folder("Group")
+    f.add_feed("A & B", "https://feeds.example.org/a.xml")
+    f.add_feed("C", "https://feeds.example.org/c.xml")
+    w.add_outline(move f)
+    let raw_str: str = w.finish_pretty()
+    let raw: [u8] = raw_str
+    let n: u64 = raw.len()
+    let mut_buf: Vec<u8> = Vec.with_capacity_u8(n)
+    let i: u64 = 0u64
+    while i < n {
+        mut_buf.push(raw[i])
+        i += 1u64
+    }
+
+    let flips: u64 = t.pick(8u64) + 1u64
+    let k: u64 = 0u64
+    while k < flips {
+        let pos: u64 = t.pick(n)
+        let mask: u8 = (t.pick(255u64) + 1u64).to_u8()
+        mut_buf[pos] = mut_buf[pos] ^ mask
+        k += 1u64
+    }
+
+    let tight: OpmlLimits = OpmlLimits {
+        max_input_bytes: 4096u64,
+        max_depth: 16u64,
+        max_outlines: 128u64,
+        max_attrs_per_outline: 32u64,
+    }
+    let r1: Result<Opml, OpmlError> = try parse_opml_with_limits(mut_buf.view_of(), tight)
+    let r2: Result<OpmlSummary, OpmlError> = try scan_opml_summary(mut_buf.view_of(), tight)
+    assert r1.is_ok() || r1.is_err()
+    assert r2.is_ok() || r2.is_err()
+}

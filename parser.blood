@@ -1,0 +1,1220 @@
+/// Specialized DOM-less streaming XML scanner primitives over `[u8]` (shared with
+/// `stream.blood` for `@budget(max_heap_allocs: 0)` scanning) and full OPML 1.0/1.1/2.0
+/// DOM deserialization (`parse_opml`, `parse_opml_str`, `parse_opml_with_limits`).
+namespace opml_outline
+
+// ---------------------------------------------------------------------------
+// Zero-Copy XML Scanner Primitives
+// ---------------------------------------------------------------------------
+
+/// Zero-copy parsed XML opening tag header borrowing directly from the input `[u8]`.
+@derive(Copy)
+pub struct XmlTagHeader {
+    /// Full tag name slice (e.g. `"opml"`, `"head"`, `"outline"`).
+    pub name: [u8]
+    /// Byte offset where the attribute span starts.
+    pub attrs_start: u64
+    /// Byte offset where the attribute span ends (excluding `/` in self-closing tags).
+    pub attrs_end: u64
+    /// Byte offset immediately after the closing `>`.
+    pub next_pos: u64
+    /// `true` for `<tag .../>`, `false` for `<tag ...>`.
+    pub self_closing: bool
+}
+
+/// Zero-copy parsed XML attribute slice.
+@derive(Copy)
+pub struct XmlAttrSlice {
+    /// Attribute name slice.
+    pub name: [u8]
+    /// Raw (still entity-encoded) attribute value slice.
+    pub value: [u8]
+    /// Byte offset of `value` in the input buffer (for diagnostics).
+    pub value_offset: u64
+    /// Byte offset immediately after the closing attribute quote.
+    pub next_pos: u64
+}
+
+/// A zero-allocation chunk emitted by [[next_decoded_segment]] when streaming XML
+/// entity-decoded bytes without heap allocation.
+@derive(Copy)
+pub enum DecodedSegment {
+    /// Contiguous raw bytes containing no `&` character.
+    Slice([u8])
+    /// Single decoded Unicode scalar encoded as 1..=4 UTF-8 bytes.
+    Char { b0: u8, b1: u8, b2: u8, b3: u8, len: u8 }
+}
+
+@inline(always)
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@inline(always)
+priv fn is_name_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '>' || b == '/' || b == '='
+}
+
+@inline(always)
+priv fn skip_xml_ws(xml: [u8], pos0: u64, end: u64) -> u64 {
+    let p: u64 = pos0
+    while p < end && is_xml_ws(xml[p]) {
+        p += 1u64
+    }
+    p
+}
+
+/// Strips an optional UTF-8 BOM (`EF BB BF`) and returns the starting byte offset.
+pub fn xml_strip_bom(xml: [u8]) -> u64 {
+    if xml.len() >= 3u64 && xml[0u64] == 0xEFu8 && xml[1u64] == 0xBBu8 && xml[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+/// Scans past `<!-- ... -->` starting at `pos` (pointing to `<`).
+priv fn skip_xml_comment(xml: [u8], pos: u64, end: u64) -> u64 fails { OpmlError } {
+    if pos + 7u64 > end {
+        fail .XmlUnexpectedEof
+    }
+    let p: u64 = pos + 4u64
+    while p + 2u64 < end {
+        let d: u64 = std.bytes.find_byte(xml, p, end - 2u64, '-')
+        if d >= end - 2u64 {
+            fail .XmlUnexpectedEof
+        }
+        if xml[d + 1u64] == '-' && xml[d + 2u64] == '>' {
+            return d + 3u64
+        }
+        p = d + 1u64
+    }
+    fail .XmlUnexpectedEof
+}
+
+/// Scans past `<? ... ?>` starting at `pos` (pointing to `<`).
+priv fn skip_xml_pi(xml: [u8], pos: u64, end: u64) -> u64 fails { OpmlError } {
+    let p: u64 = pos + 2u64
+    while p + 1u64 < end {
+        let q: u64 = std.bytes.find_byte(xml, p, end - 1u64, '?')
+        if q >= end - 1u64 {
+            fail .XmlUnexpectedEof
+        }
+        if xml[q + 1u64] == '>' {
+            return q + 2u64
+        }
+        p = q + 1u64
+    }
+    fail .XmlUnexpectedEof
+}
+
+/// Scans `<![CDATA[ ... ]]>` starting at `pos` (`<`). Returns `(content_start, content_end, after)`.
+priv fn scan_xml_cdata(xml: [u8], pos: u64, end: u64) -> (u64, u64, u64) fails { OpmlError } {
+    if pos + 12u64 > end {
+        fail .XmlUnexpectedEof
+    }
+    let content_start: u64 = pos + 9u64
+    let p: u64 = content_start
+    while p + 2u64 < end {
+        let b: u64 = std.bytes.find_byte(xml, p, end - 2u64, ']')
+        if b >= end - 2u64 {
+            fail .XmlUnexpectedEof
+        }
+        if xml[b + 1u64] == ']' && xml[b + 2u64] == '>' {
+            return (content_start, b, b + 3u64)
+        }
+        p = b + 1u64
+    }
+    fail .XmlUnexpectedEof
+}
+
+/// Checks if `xml[pos..]` starts with `<!DOCTYPE` or `<!ENTITY` (ASCII case-insensitive).
+priv fn is_forbidden_decl(xml: [u8], pos: u64, end: u64) -> bool {
+    if pos + 9u64 <= end {
+        let c2: u8 = xml[pos + 2u64] | 32u8
+        let c3: u8 = xml[pos + 3u64] | 32u8
+        let c4: u8 = xml[pos + 4u64] | 32u8
+        let c5: u8 = xml[pos + 5u64] | 32u8
+        let c6: u8 = xml[pos + 6u64] | 32u8
+        let c7: u8 = xml[pos + 7u64] | 32u8
+        let c8: u8 = xml[pos + 8u64] | 32u8
+        if c2 == 'd' && c3 == 'o' && c4 == 'c' && c5 == 't' && c6 == 'y' && c7 == 'p' && c8 == 'e' {
+            return true
+        }
+    }
+    if pos + 8u64 <= end {
+        let c2: u8 = xml[pos + 2u64] | 32u8
+        let c3: u8 = xml[pos + 3u64] | 32u8
+        let c4: u8 = xml[pos + 4u64] | 32u8
+        let c5: u8 = xml[pos + 5u64] | 32u8
+        let c6: u8 = xml[pos + 6u64] | 32u8
+        let c7: u8 = xml[pos + 7u64] | 32u8
+        if c2 == 'e' && c3 == 'n' && c4 == 't' && c5 == 'i' && c6 == 't' && c7 == 'y' {
+            return true
+        }
+    }
+    false
+}
+
+/// Handles `<!...` starting at `pos` (`<`): skips comments/CDATA, rejects `<!DOCTYPE`/`<!ENTITY`.
+pub fn skip_xml_bang(xml: [u8], pos: u64, end: u64) -> u64 fails { OpmlError } {
+    if pos + 3u64 > end {
+        fail .XmlUnexpectedEof
+    }
+    if pos + 4u64 <= end && xml[pos + 2u64] == '-' && xml[pos + 3u64] == '-' {
+        return skip_xml_comment(xml, pos, end)?
+    }
+    if pos + 9u64 <= end && std.bytes.eq(xml[pos..pos + 9u64], "<![CDATA[") {
+        let (_, _, after) = scan_xml_cdata(xml, pos, end)?
+        return after
+    }
+    if is_forbidden_decl(xml, pos, end) {
+        fail .XmlDoctypeForbidden
+    }
+    fail .XmlMalformed { offset: pos }
+}
+
+/// Advances to the next structural `<tag` or `</tag`, skipping whitespace, text, comments, and PIs.
+/// Rejects `<!DOCTYPE` / `<!ENTITY`. Returns `end` at EOF.
+pub fn next_xml_tag_pos(xml: [u8], pos0: u64, end: u64) -> u64 fails { OpmlError } {
+    let p: u64 = pos0
+    while p < end {
+        let lt: u64 = std.bytes.find_byte(xml, p, end, '<')
+        if lt >= end {
+            return end
+        }
+        if lt + 1u64 >= end {
+            fail .XmlUnexpectedEof
+        }
+        let next_b: u8 = xml[lt + 1u64]
+        if next_b == '?' {
+            p = skip_xml_pi(xml, lt, end)?
+        } else if next_b == '!' {
+            p = skip_xml_bang(xml, lt, end)?
+        } else {
+            return lt
+        }
+    }
+    end
+}
+
+/// Advances to the next top-level structural tag, rejecting non-whitespace text before root.
+priv fn next_prolog_tag_pos(xml: [u8], pos0: u64, end: u64) -> u64 fails { OpmlError } {
+    let p: u64 = pos0
+    while p < end {
+        p = skip_xml_ws(xml, p, end)
+        if p >= end {
+            return end
+        }
+        if xml[p] != '<' {
+            fail .XmlMalformed { offset: p }
+        }
+        if p + 1u64 >= end {
+            fail .XmlUnexpectedEof
+        }
+        let nb: u8 = xml[p + 1u64]
+        if nb == '?' {
+            p = skip_xml_pi(xml, p, end)?
+        } else if nb == '!' {
+            p = skip_xml_bang(xml, p, end)?
+        } else {
+            return p
+        }
+    }
+    end
+}
+
+/// Scans an opening XML tag `<name ...>` or `<name .../>` starting at `pos` (`<`).
+/// Zero heap allocations.
+pub fn scan_open_tag(xml: [u8], pos: u64, end: u64) -> XmlTagHeader fails { OpmlError } {
+    let p: u64 = pos + 1u64
+    if p >= end {
+        fail .XmlUnexpectedEof
+    }
+    let name_start: u64 = p
+    while p < end && !is_name_delim(xml[p]) {
+        p += 1u64
+    }
+    if p == name_start {
+        fail .XmlMalformed { offset: pos }
+    }
+    let name: [u8] = xml[name_start..p]
+    let attrs_start: u64 = p
+
+    while p < end {
+        let b: u8 = xml[p]
+        if b == '>' {
+            let self_closing: bool = p > attrs_start && xml[p - 1u64] == '/'
+            let attrs_end: u64 = if self_closing { p - 1u64 } else { p }
+            return XmlTagHeader {
+                name,
+                attrs_start,
+                attrs_end,
+                next_pos: p + 1u64,
+                self_closing,
+            }
+        }
+        if b == '"' || b == '\'' {
+            let close_q: u64 = std.bytes.find_byte(xml, p + 1u64, end, b)
+            if close_q >= end {
+                fail .XmlUnexpectedEof
+            }
+            p = close_q + 1u64
+        } else if b == '<' {
+            fail .XmlMalformed { offset: p }
+        } else {
+            p += 1u64
+        }
+    }
+    fail .XmlUnexpectedEof
+}
+
+/// Scans a closing tag `</name>` starting at `pos` (`<`). Returns `(name, next_pos)`.
+pub fn scan_close_tag(xml: [u8], pos: u64, end: u64) -> ([u8], u64) fails { OpmlError } {
+    if pos + 2u64 >= end || xml[pos + 1u64] != '/' {
+        fail .XmlMalformed { offset: pos }
+    }
+    let p: u64 = pos + 2u64
+    let name_start: u64 = p
+    while p < end && !is_name_delim(xml[p]) {
+        p += 1u64
+    }
+    if p == name_start {
+        fail .XmlMalformed { offset: pos }
+    }
+    let name: [u8] = xml[name_start..p]
+    p = skip_xml_ws(xml, p, end)
+    if p >= end || xml[p] != '>' {
+        fail .XmlMalformed { offset: p }
+    }
+    (name, p + 1u64)
+}
+
+/// Reads the next XML attribute in `xml[pos0..attrs_end]`. Returns `.None` when exhausted.
+/// Zero heap allocations.
+pub fn next_xml_attr(xml: [u8], pos0: u64, attrs_end: u64) -> Option<XmlAttrSlice> fails { OpmlError } {
+    let p: u64 = skip_xml_ws(xml, pos0, attrs_end)
+    if p >= attrs_end {
+        return .None
+    }
+    let name_start: u64 = p
+    while p < attrs_end && !is_name_delim(xml[p]) {
+        p += 1u64
+    }
+    if p == name_start {
+        fail .XmlMalformed { offset: p }
+    }
+    let name: [u8] = xml[name_start..p]
+    p = skip_xml_ws(xml, p, attrs_end)
+    if p >= attrs_end || xml[p] != '=' {
+        fail .XmlMalformed { offset: p }
+    }
+    p = skip_xml_ws(xml, p + 1u64, attrs_end)
+    if p >= attrs_end {
+        fail .XmlUnexpectedEof
+    }
+    let quote: u8 = xml[p]
+    if quote != '"' && quote != '\'' {
+        fail .XmlMalformed { offset: p }
+    }
+    let val_start: u64 = p + 1u64
+    let val_end: u64 = std.bytes.find_byte(xml, val_start, attrs_end, quote)
+    if val_end >= attrs_end {
+        fail .XmlUnexpectedEof
+    }
+    .Some(XmlAttrSlice {
+        name,
+        value: xml[val_start..val_end],
+        value_offset: val_start,
+        next_pos: val_end + 1u64,
+    })
+}
+
+/// Skips an already-opened non-self-closing XML element until its matching close tag.
+/// Enforces `limits.max_depth` and rejects `<!DOCTYPE`/`<!ENTITY`. Zero heap allocations.
+pub fn skip_xml_element(
+    xml: [u8],
+    pos0: u64,
+    end: u64,
+    base_depth: u64,
+    limits: OpmlLimits,
+) -> u64 fails { OpmlError } {
+    let rel_depth: u64 = 1u64
+    let p: u64 = pos0
+    while rel_depth > 0u64 {
+        let lt: u64 = next_xml_tag_pos(xml, p, end)?
+        if lt >= end {
+            fail .XmlUnexpectedEof
+        }
+        if xml[lt + 1u64] == '/' {
+            let (_, after) = scan_close_tag(xml, lt, end)?
+            rel_depth -= 1u64
+            p = after
+        } else {
+            let tag: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if !tag.self_closing {
+                rel_depth += 1u64
+                if base_depth + rel_depth > limits.max_depth {
+                    fail .DepthExceeded {
+                        depth: base_depth + rel_depth,
+                        limit: limits.max_depth,
+                    }
+                }
+            }
+            p = tag.next_pos
+        }
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// XML Entity Decoding (Allocating & Strictly Zero-Alloc Streaming)
+// ---------------------------------------------------------------------------
+
+priv fn parse_char_ref_codepoint(body: [u8], offset: u64) -> u32 fails { OpmlError } {
+    let n: u64 = body.len()
+    if n == 0u64 {
+        fail .XmlInvalidEntity { offset }
+    }
+    let cp: u32 = 0u32
+    if body[0u64] == 'x' || body[0u64] == 'X' {
+        if n == 1u64 || n > 9u64 {
+            fail .XmlInvalidEntity { offset }
+        }
+        let i: u64 = 1u64
+        while i < n {
+            let c: u8 = body[i]
+            let d: u32 = if c >= '0' && c <= '9' {
+                (c - '0').to_u32()
+            } else if c >= 'a' && c <= 'f' {
+                (c - 'a' + 10u8).to_u32()
+            } else if c >= 'A' && c <= 'F' {
+                (c - 'A' + 10u8).to_u32()
+            } else {
+                fail .XmlInvalidEntity { offset }
+            }
+            cp = (cp << 4u32) | d
+            if cp > 0x10_FFFFu32 {
+                fail .XmlInvalidEntity { offset }
+            }
+            i += 1u64
+        }
+    } else {
+        if n > 8u64 {
+            fail .XmlInvalidEntity { offset }
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let c: u8 = body[i]
+            if c < '0' || c > '9' {
+                fail .XmlInvalidEntity { offset }
+            }
+            cp = cp * 10u32 + (c - '0').to_u32()
+            if cp > 0x10_FFFFu32 {
+                fail .XmlInvalidEntity { offset }
+            }
+            i += 1u64
+        }
+    }
+    if cp == 0u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        fail .XmlInvalidEntity { offset }
+    }
+    cp
+}
+
+@inline(always)
+priv fn utf8_scalar_len(cp: u32) -> u64 {
+    if cp < 0x80u32 { 1u64 }
+    else if cp < 0x800u32 { 2u64 }
+    else if cp < 0x10000u32 { 3u64 }
+    else { 4u64 }
+}
+
+@inline(always)
+priv fn scalar_to_segment(cp: u32) -> DecodedSegment {
+    if cp < 0x80u32 {
+        .Char { b0: cp.to_u8(), b1: 0u8, b2: 0u8, b3: 0u8, len: 1u8 }
+    } else if cp < 0x800u32 {
+        .Char {
+            b0: (0xC0u32 | (cp >> 6u32)).to_u8(),
+            b1: (0x80u32 | (cp & 0x3Fu32)).to_u8(),
+            b2: 0u8,
+            b3: 0u8,
+            len: 2u8,
+        }
+    } else if cp < 0x10000u32 {
+        .Char {
+            b0: (0xE0u32 | (cp >> 12u32)).to_u8(),
+            b1: (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8(),
+            b2: (0x80u32 | (cp & 0x3Fu32)).to_u8(),
+            b3: 0u8,
+            len: 3u8,
+        }
+    } else {
+        .Char {
+            b0: (0xF0u32 | (cp >> 18u32)).to_u8(),
+            b1: (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8(),
+            b2: (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8(),
+            b3: (0x80u32 | (cp & 0x3Fu32)).to_u8(),
+            len: 4u8,
+        }
+    }
+}
+
+priv fn decode_entity_codepoint(ent: [u8], offset: u64) -> u32 fails { OpmlError } {
+    let n: u64 = ent.len()
+    if n == 2u64 {
+        if ent[0u64] == 'l' && ent[1u64] == 't' { return 60u32 }
+        if ent[0u64] == 'g' && ent[1u64] == 't' { return 62u32 }
+    } else if n == 3u64 {
+        if ent[0u64] == 'a' && ent[1u64] == 'm' && ent[2u64] == 'p' { return 38u32 }
+    } else if n == 4u64 {
+        if std.bytes.eq(ent, "quot") { return 34u32 }
+        if std.bytes.eq(ent, "apos") { return 39u32 }
+    }
+    if n > 1u64 && ent[0u64] == '#' {
+        return parse_char_ref_codepoint(ent[1u64..n], offset)?
+    }
+    fail .XmlInvalidEntity { offset }
+}
+
+/// Computes the exact entity-decoded UTF-8 byte length of `raw` with zero heap allocations.
+pub fn decoded_xml_bytes_len(raw: [u8], base_offset: u64) -> u64 fails { OpmlError } {
+    let n: u64 = raw.len()
+    let first_amp: u64 = std.bytes.find_byte(raw, 0u64, n, '&')
+    if first_amp >= n {
+        return n
+    }
+    let total: u64 = first_amp
+    let p: u64 = first_amp
+    while p < n {
+        let amp: u64 = std.bytes.find_byte(raw, p, n, '&')
+        if amp >= n {
+            total += n - p
+            break
+        }
+        total += amp - p
+        let semi: u64 = std.bytes.find_byte(raw, amp + 1u64, n, ';')
+        if semi >= n {
+            fail .XmlInvalidEntity { offset: base_offset + amp }
+        }
+        let cp: u32 = decode_entity_codepoint(raw[amp + 1u64..semi], base_offset + amp)?
+        total += utf8_scalar_len(cp)
+        p = semi + 1u64
+    }
+    total
+}
+
+/// Streams the next entity-decoded chunk from `raw` starting at `pos` with strictly zero heap
+/// allocations. Fast-path yields the entire raw slice in a single `.Slice(raw)` when no `&` exists.
+pub fn next_decoded_segment(
+    raw: [u8],
+    mut pos: u64,
+    base_offset: u64,
+) -> Option<DecodedSegment> fails { OpmlError } {
+    let n: u64 = raw.len()
+    if pos >= n {
+        return .None
+    }
+    let p: u64 = pos
+    if raw[p] == '&' {
+        let semi: u64 = std.bytes.find_byte(raw, p + 1u64, n, ';')
+        if semi >= n {
+            fail .XmlInvalidEntity { offset: base_offset + p }
+        }
+        let cp: u32 = decode_entity_codepoint(raw[p + 1u64..semi], base_offset + p)?
+        pos = semi + 1u64
+        return .Some(scalar_to_segment(cp))
+    }
+    let amp: u64 = std.bytes.find_byte(raw, p, n, '&')
+    if amp >= n {
+        pos = n
+        return .Some(.Slice(raw[p..n]))
+    }
+    pos = amp
+    .Some(.Slice(raw[p..amp]))
+}
+
+/// Appends entity-decoded bytes of `raw` into `out`.
+pub fn unescape_xml_into(raw: [u8], base_offset: u64, mut out: std.bytes.Bytes) fails { OpmlError } {
+    let pos: u64 = 0u64
+    loop {
+        let .Some(seg) = next_decoded_segment(raw, mut pos, base_offset)? else { break }
+        match seg {
+            .Slice(s) => out.push_bytes(s),
+            .Char { b0, b1, b2, b3, len } => {
+                out.push_byte(b0)
+                if len >= 2u8 { out.push_byte(b1) }
+                if len >= 3u8 { out.push_byte(b2) }
+                if len >= 4u8 { out.push_byte(b3) }
+            }
+        }
+    }
+}
+
+/// Decodes XML entities in `raw` into an owned UTF-8 `str`, reusing `scratch` on the entity path.
+pub fn unescape_xml_to_str(
+    raw: [u8],
+    base_offset: u64,
+    mut scratch: std.bytes.Bytes,
+) -> str fails { OpmlError } {
+    let n: u64 = raw.len()
+    if std.bytes.find_byte(raw, 0u64, n, '&') >= n {
+        let s: str = try {
+            std.text.from_utf8_slice(raw)?
+        } catch {
+            _ => fail .InvalidUtf8,
+        }
+        return s
+    }
+    scratch.clear()
+    unescape_xml_into(raw, base_offset, mut scratch)?
+    let s: str = try {
+        std.text.from_utf8_slice(scratch.view_of())?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Head Leaf Content Scanning & Primitive Value Parsers (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Scans the inner raw content span `(content_start, content_end, after_close)` of a leaf
+/// `<head>` element (e.g. `<title>...</title>`) whose opening tag was just parsed.
+/// Verifies that the closing tag matches `expected_name` and skips comments/CDATA safely.
+/// Zero heap allocations.
+pub fn scan_leaf_element_span(
+    xml: [u8],
+    pos0: u64,
+    end: u64,
+    expected_name: [u8],
+) -> (u64, u64, u64) fails { OpmlError } {
+    let p: u64 = pos0
+    loop {
+        let lt: u64 = std.bytes.find_byte(xml, p, end, '<')
+        if lt >= end {
+            fail .XmlUnexpectedEof
+        }
+        if lt + 1u64 >= end {
+            fail .XmlUnexpectedEof
+        }
+        let nb: u8 = xml[lt + 1u64]
+        if nb == '/' {
+            let (close_name, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(close_name, expected_name) {
+                fail .XmlTagMismatch { offset: lt }
+            }
+            return (pos0, lt, after)
+        } else if nb == '!' {
+            p = skip_xml_bang(xml, lt, end)?
+        } else if nb == '?' {
+            p = skip_xml_pi(xml, lt, end)?
+        } else {
+            fail .XmlMalformed { offset: lt }
+        }
+    }
+}
+
+/// Computes the exact UTF-8 byte length of a leaf element's inner XML content (handling
+/// plain text, XML entities, `<![CDATA[...]]>`, and skipping `<!-- ... -->` comments)
+/// with strictly zero heap allocations.
+pub fn decoded_element_content_len(raw: [u8], base_offset: u64) -> u64 fails { OpmlError } {
+    let n: u64 = raw.len()
+    let first_lt: u64 = std.bytes.find_byte(raw, 0u64, n, '<')
+    if first_lt >= n {
+        return decoded_xml_bytes_len(raw, base_offset)?
+    }
+    let total: u64 = 0u64
+    let p: u64 = 0u64
+    while p < n {
+        let lt: u64 = std.bytes.find_byte(raw, p, n, '<')
+        if lt >= n {
+            total += decoded_xml_bytes_len(raw[p..n], base_offset + p)?
+            break
+        }
+        if lt > p {
+            total += decoded_xml_bytes_len(raw[p..lt], base_offset + p)?
+        }
+        if lt + 9u64 <= n && std.bytes.eq(raw[lt..lt + 9u64], "<![CDATA[") {
+            let (cs, ce, after) = scan_xml_cdata(raw, lt, n)?
+            total += ce - cs
+            p = after
+        } else if lt + 1u64 < n && raw[lt + 1u64] == '!' {
+            p = skip_xml_bang(raw, lt, n)?
+        } else if lt + 1u64 < n && raw[lt + 1u64] == '?' {
+            p = skip_xml_pi(raw, lt, n)?
+        } else {
+            fail .XmlMalformed { offset: base_offset + lt }
+        }
+    }
+    total
+}
+
+/// Decodes a leaf element's inner raw content (plain text + XML entities + CDATA, ignoring
+/// comments/PIs) into `out`.
+pub fn decode_element_content_into(
+    raw: [u8],
+    base_offset: u64,
+    mut out: std.bytes.Bytes,
+) fails { OpmlError } {
+    let n: u64 = raw.len()
+    let first_lt: u64 = std.bytes.find_byte(raw, 0u64, n, '<')
+    if first_lt >= n {
+        unescape_xml_into(raw, base_offset, mut out)?
+        return
+    }
+    let p: u64 = 0u64
+    while p < n {
+        let lt: u64 = std.bytes.find_byte(raw, p, n, '<')
+        if lt >= n {
+            unescape_xml_into(raw[p..n], base_offset + p, mut out)?
+            break
+        }
+        if lt > p {
+            unescape_xml_into(raw[p..lt], base_offset + p, mut out)?
+        }
+        if lt + 9u64 <= n && std.bytes.eq(raw[lt..lt + 9u64], "<![CDATA[") {
+            let (cs, ce, after) = scan_xml_cdata(raw, lt, n)?
+            out.push_bytes(raw[cs..ce])
+            p = after
+        } else if lt + 1u64 < n && raw[lt + 1u64] == '!' {
+            p = skip_xml_bang(raw, lt, n)?
+        } else if lt + 1u64 < n && raw[lt + 1u64] == '?' {
+            p = skip_xml_pi(raw, lt, n)?
+        } else {
+            fail .XmlMalformed { offset: base_offset + lt }
+        }
+    }
+}
+
+/// Decodes a leaf element's inner raw content into an owned UTF-8 `str`, reusing `scratch`.
+pub fn decode_element_content_to_str(
+    raw: [u8],
+    base_offset: u64,
+    mut scratch: std.bytes.Bytes,
+) -> str fails { OpmlError } {
+    let n: u64 = raw.len()
+    if std.bytes.find_byte(raw, 0u64, n, '<') >= n {
+        return unescape_xml_to_str(raw, base_offset, mut scratch)?
+    }
+    scratch.clear()
+    decode_element_content_into(raw, base_offset, mut scratch)?
+    let s: str = try {
+        std.text.from_utf8_slice(scratch.view_of())?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+    s
+}
+
+/// Streams the next decoded chunk of a leaf element's inner content (handling entities,
+/// CDATA, and comments) with strictly zero heap allocations.
+pub fn next_element_decoded_segment(
+    raw: [u8],
+    mut pos: u64,
+    base_offset: u64,
+) -> Option<DecodedSegment> fails { OpmlError } {
+    let n: u64 = raw.len()
+    while pos < n {
+        let p: u64 = pos
+        let b0: u8 = raw[p]
+        if b0 == '<' {
+            if p + 9u64 <= n && std.bytes.eq(raw[p..p + 9u64], "<![CDATA[") {
+                let (cs, ce, after) = scan_xml_cdata(raw, p, n)?
+                pos = after
+                if ce > cs {
+                    return .Some(.Slice(raw[cs..ce]))
+                }
+                continue
+            } else if p + 1u64 < n && raw[p + 1u64] == '!' {
+                pos = skip_xml_bang(raw, p, n)?
+                continue
+            } else if p + 1u64 < n && raw[p + 1u64] == '?' {
+                pos = skip_xml_pi(raw, p, n)?
+                continue
+            } else {
+                fail .XmlMalformed { offset: base_offset + p }
+            }
+        }
+        let lt: u64 = std.bytes.find_byte(raw, p, n, '<')
+        let seg_end: u64 = if lt < n { lt } else { n }
+        let rel_pos: u64 = 0u64
+        let sub: [u8] = raw[p..seg_end]
+        let got: Option<DecodedSegment> = next_decoded_segment(sub, mut rel_pos, base_offset + p)?
+        match got {
+            .Some(seg) => {
+                pos = p + rel_pos
+                return .Some(seg)
+            }
+            .None => {
+                pos = seg_end
+            }
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let x: u8 = a[i]
+        let y: u8 = b[i]
+        let lx: u8 = if x >= 'A' && x <= 'Z' { x + 32u8 } else { x }
+        let ly: u8 = if y >= 'A' && y <= 'Z' { y + 32u8 } else { y }
+        if lx != ly {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses an OPML boolean attribute (`true`/`false`, plus `hard-xml` aliases `t`/`f`, `1`/`0`,
+/// `yes`/`no`, `y`/`n`, `on`/`off`, ASCII case-insensitive). Zero heap allocations.
+pub fn parse_xml_bool(raw: [u8], attr: str, offset: u64) -> bool fails { OpmlError } {
+    if ascii_eq_ignore_case(raw, "true")
+        || ascii_eq_ignore_case(raw, "1")
+        || ascii_eq_ignore_case(raw, "t")
+        || ascii_eq_ignore_case(raw, "yes")
+        || ascii_eq_ignore_case(raw, "y")
+        || ascii_eq_ignore_case(raw, "on")
+    {
+        return true
+    }
+    if ascii_eq_ignore_case(raw, "false")
+        || ascii_eq_ignore_case(raw, "0")
+        || ascii_eq_ignore_case(raw, "f")
+        || ascii_eq_ignore_case(raw, "no")
+        || ascii_eq_ignore_case(raw, "n")
+        || ascii_eq_ignore_case(raw, "off")
+    {
+        return false
+    }
+    fail .InvalidBool { attr: attr.clone(), offset }
+}
+
+/// Parses a signed 32-bit decimal integer (`-2147483648..=2147483647`) from `raw` with
+/// strictly zero heap allocations.
+pub fn parse_xml_i32(raw: [u8], field: str, offset: u64) -> i32 fails { OpmlError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail .InvalidInteger { field: field.clone(), offset }
+    }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if raw[0u64] == '-' {
+        neg = true
+        i = 1u64
+    } else if raw[0u64] == '+' {
+        i = 1u64
+    }
+    if i >= n {
+        fail .InvalidInteger { field: field.clone(), offset }
+    }
+    let limit: u64 = if neg { 2_147_483_648u64 } else { 2_147_483_647u64 }
+    let acc: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' {
+            fail .InvalidInteger { field: field.clone(), offset: offset + i }
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (limit - d) / 10u64 {
+            fail .InvalidInteger { field: field.clone(), offset: offset + i }
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if acc == 2_147_483_648u64 {
+            -2_147_483_647i32 - 1i32
+        } else {
+            -(acc.to_i32())
+        }
+    } else {
+        acc.to_i32()
+    }
+}
+
+/// Returns `true` if `raw` is a valid OPML version (`"1.0"`, `"1.1"`, or `"2.0"`).
+@inline(always)
+pub fn is_valid_opml_version(raw: [u8]) -> bool {
+    raw.len() == 3u64
+        && raw[1u64] == '.'
+        && ((raw[0u64] == '1' && (raw[2u64] == '0' || raw[2u64] == '1'))
+            || (raw[0u64] == '2' && raw[2u64] == '0'))
+}
+
+// ---------------------------------------------------------------------------
+// Full OPML 1.0 / 1.1 / 2.0 DOM Parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_head_dom(
+    xml: [u8],
+    pos0: u64,
+    end: u64,
+    limits: OpmlLimits,
+    mut scratch: std.bytes.Bytes,
+) -> (Head, u64) fails { OpmlError } {
+    let head: Head = Head {}
+    let p: u64 = pos0
+    loop {
+        let lt: u64 = next_xml_tag_pos(xml, p, end)?
+        if lt >= end {
+            fail .XmlUnexpectedEof
+        }
+        if xml[lt + 1u64] == '/' {
+            let (close_name, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(close_name, "head") {
+                fail .XmlTagMismatch { offset: lt }
+            }
+            return (head, after)
+        }
+        let tag: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        let nm: [u8] = tag.name
+        let nlen: u64 = nm.len()
+        let is_str_field: u8 = 0u8
+        let is_int_field: u8 = 0u8
+
+        if nlen == 5u64 && std.bytes.eq(nm, "title") { is_str_field = 1u8 }
+        else if nlen == 11u64 && std.bytes.eq(nm, "dateCreated") { is_str_field = 2u8 }
+        else if nlen == 12u64 && std.bytes.eq(nm, "dateModified") { is_str_field = 3u8 }
+        else if nlen == 9u64 && std.bytes.eq(nm, "ownerName") { is_str_field = 4u8 }
+        else if nlen == 10u64 && std.bytes.eq(nm, "ownerEmail") { is_str_field = 5u8 }
+        else if nlen == 7u64 && std.bytes.eq(nm, "ownerId") { is_str_field = 6u8 }
+        else if nlen == 4u64 && std.bytes.eq(nm, "docs") { is_str_field = 7u8 }
+        else if nlen == 14u64 && std.bytes.eq(nm, "expansionState") { is_str_field = 8u8 }
+        else if nlen == 15u64 && std.bytes.eq(nm, "vertScrollState") { is_int_field = 1u8 }
+        else if nlen == 9u64 && std.bytes.eq(nm, "windowTop") { is_int_field = 2u8 }
+        else if nlen == 10u64 && std.bytes.eq(nm, "windowLeft") { is_int_field = 3u8 }
+        else if nlen == 12u64 && std.bytes.eq(nm, "windowBottom") { is_int_field = 4u8 }
+        else if nlen == 11u64 && std.bytes.eq(nm, "windowRight") { is_int_field = 5u8 }
+
+        if is_str_field > 0u8 {
+            let val: str = if tag.self_closing {
+                p = tag.next_pos
+                ""
+            } else {
+                let (cs, ce, after) = scan_leaf_element_span(xml, tag.next_pos, end, nm)?
+                p = after
+                decode_element_content_to_str(xml[cs..ce], cs, mut scratch)?
+            }
+            if is_str_field == 1u8 { head.title = .Some(move val) }
+            else if is_str_field == 2u8 { head.date_created = .Some(move val) }
+            else if is_str_field == 3u8 { head.date_modified = .Some(move val) }
+            else if is_str_field == 4u8 { head.owner_name = .Some(move val) }
+            else if is_str_field == 5u8 { head.owner_email = .Some(move val) }
+            else if is_str_field == 6u8 { head.owner_id = .Some(move val) }
+            else if is_str_field == 7u8 { head.docs = .Some(move val) }
+            else { head.expansion_state = .Some(move val) }
+        } else if is_int_field > 0u8 {
+            let field_name: str = if is_int_field == 1u8 { "vertScrollState" }
+                else if is_int_field == 2u8 { "windowTop" }
+                else if is_int_field == 3u8 { "windowLeft" }
+                else if is_int_field == 4u8 { "windowBottom" }
+                else { "windowRight" }
+            if tag.self_closing {
+                fail .InvalidInteger { field: field_name, offset: lt }
+            }
+            let (cs, ce, after) = scan_leaf_element_span(xml, tag.next_pos, end, nm)?
+            p = after
+            let raw_int: [u8] = xml[cs..ce]
+            let iv: i32 = if std.bytes.find_byte(raw_int, 0u64, raw_int.len(), '<') < raw_int.len()
+                || std.bytes.find_byte(raw_int, 0u64, raw_int.len(), '&') < raw_int.len()
+            {
+                scratch.clear()
+                decode_element_content_into(raw_int, cs, mut scratch)?
+                parse_xml_i32(scratch.view_of(), field_name, cs)?
+            } else {
+                parse_xml_i32(raw_int, field_name, cs)?
+            }
+            if is_int_field == 1u8 { head.vert_scroll_state = .Some(iv) }
+            else if is_int_field == 2u8 { head.window_top = .Some(iv) }
+            else if is_int_field == 3u8 { head.window_left = .Some(iv) }
+            else if is_int_field == 4u8 { head.window_bottom = .Some(iv) }
+            else { head.window_right = .Some(iv) }
+        } else {
+            p = if tag.self_closing {
+                tag.next_pos
+            } else {
+                skip_xml_element(xml, tag.next_pos, end, 2u64, limits)?
+            }
+        }
+    }
+}
+
+priv fn parse_outline_dom(
+    xml: [u8],
+    tag: XmlTagHeader,
+    end: u64,
+    depth: u64,
+    limits: OpmlLimits,
+    mut total_outlines: u64,
+    mut scratch: std.bytes.Bytes,
+) -> (Outline, u64) fails { OpmlError } {
+    if depth > limits.max_depth {
+        fail .DepthExceeded { depth, limit: limits.max_depth }
+    }
+    total_outlines += 1u64
+    if total_outlines > limits.max_outlines {
+        fail .LimitExceeded { kind: "outlines", actual: total_outlines, limit: limits.max_outlines }
+    }
+
+    let o: Outline = Outline {}
+    let ap: u64 = tag.attrs_start
+    let attr_count: u64 = 0u64
+    loop {
+        let .Some(a) = next_xml_attr(xml, ap, tag.attrs_end)? else { break }
+        attr_count += 1u64
+        if attr_count > limits.max_attrs_per_outline {
+            fail .LimitExceeded {
+                kind: "attrs_per_outline",
+                actual: attr_count,
+                limit: limits.max_attrs_per_outline,
+            }
+        }
+        ap = a.next_pos
+        let an: [u8] = a.name
+        let alen: u64 = an.len()
+        if alen == 4u64 && std.bytes.eq(an, "text") {
+            o.text = unescape_xml_to_str(a.value, a.value_offset, mut scratch)?
+        } else if alen == 4u64 && std.bytes.eq(an, "type") {
+            o.outline_type = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 5u64 && std.bytes.eq(an, "title") {
+            o.title = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 6u64 && std.bytes.eq(an, "xmlUrl") {
+            o.xml_url = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 7u64 && std.bytes.eq(an, "htmlUrl") {
+            o.html_url = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 11u64 && std.bytes.eq(an, "description") {
+            o.description = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 8u64 && std.bytes.eq(an, "category") {
+            o.category = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 8u64 && std.bytes.eq(an, "language") {
+            o.language = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 7u64 && std.bytes.eq(an, "created") {
+            o.created = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 7u64 && std.bytes.eq(an, "version") {
+            o.version = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 3u64 && std.bytes.eq(an, "url") {
+            o.url = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        } else if alen == 9u64 && std.bytes.eq(an, "isComment") {
+            o.is_comment = .Some(parse_xml_bool(a.value, "isComment", a.value_offset)?)
+        } else if alen == 12u64 && std.bytes.eq(an, "isBreakpoint") {
+            o.is_breakpoint = .Some(parse_xml_bool(a.value, "isBreakpoint", a.value_offset)?)
+        } else {
+            let cname: str = try {
+                std.text.from_utf8_slice(an)?
+            } catch {
+                _ => fail .InvalidUtf8,
+            }
+            let cval: str = unescape_xml_to_str(a.value, a.value_offset, mut scratch)?
+            o.extra_attrs.push(CustomAttr { name: move cname, value: move cval })
+        }
+    }
+
+    if tag.self_closing {
+        return (o, tag.next_pos)
+    }
+
+    let p: u64 = tag.next_pos
+    loop {
+        let lt: u64 = next_xml_tag_pos(xml, p, end)?
+        if lt >= end {
+            fail .XmlUnexpectedEof
+        }
+        if xml[lt + 1u64] == '/' {
+            let (close_name, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(close_name, "outline") {
+                fail .XmlTagMismatch { offset: lt }
+            }
+            return (o, after)
+        }
+        let child_tag: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        if std.bytes.eq(child_tag.name, "outline") {
+            let (child, after) = parse_outline_dom(
+                xml,
+                child_tag,
+                end,
+                depth + 1u64,
+                limits,
+                mut total_outlines,
+                mut scratch,
+            )?
+            o.outlines.push(move child)
+            p = after
+        } else {
+            p = if child_tag.self_closing {
+                child_tag.next_pos
+            } else {
+                skip_xml_element(xml, child_tag.next_pos, end, depth + 1u64, limits)?
+            }
+        }
+    }
+}
+
+priv fn parse_body_dom(
+    xml: [u8],
+    pos0: u64,
+    end: u64,
+    limits: OpmlLimits,
+    mut total_outlines: u64,
+    mut scratch: std.bytes.Bytes,
+) -> (Body, u64) fails { OpmlError } {
+    let body: Body = Body {}
+    let p: u64 = pos0
+    loop {
+        let lt: u64 = next_xml_tag_pos(xml, p, end)?
+        if lt >= end {
+            fail .XmlUnexpectedEof
+        }
+        if xml[lt + 1u64] == '/' {
+            let (close_name, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(close_name, "body") {
+                fail .XmlTagMismatch { offset: lt }
+            }
+            return (body, after)
+        }
+        let tag: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        if std.bytes.eq(tag.name, "outline") {
+            let (o, after) = parse_outline_dom(
+                xml,
+                tag,
+                end,
+                1u64,
+                limits,
+                mut total_outlines,
+                mut scratch,
+            )?
+            body.outlines.push(move o)
+            p = after
+        } else {
+            p = if tag.self_closing {
+                tag.next_pos
+            } else {
+                skip_xml_element(xml, tag.next_pos, end, 2u64, limits)?
+            }
+        }
+    }
+}
+
+/// Parses an OPML 1.0, 1.1, or 2.0 XML document from UTF-8 bytes using custom [[OpmlLimits]].
+pub fn parse_opml_with_limits(data: [u8], limits: OpmlLimits) -> Opml fails { OpmlError } {
+    let end: u64 = data.len()
+    if end > limits.max_input_bytes {
+        fail .LimitExceeded { kind: "input_bytes", actual: end, limit: limits.max_input_bytes }
+    }
+    if !std.bytes.is_valid_utf8(data) {
+        fail .InvalidUtf8
+    }
+
+    let p: u64 = xml_strip_bom(data)
+    let root_lt: u64 = next_prolog_tag_pos(data, p, end)?
+    if root_lt >= end || data[root_lt + 1u64] == '/' {
+        fail .MissingRootOpml
+    }
+    let root: XmlTagHeader = scan_open_tag(data, root_lt, end)?
+    if !std.bytes.eq(root.name, "opml") {
+        fail .MissingRootOpml
+    }
+
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let version_opt: Option<str> = .None
+    let ap: u64 = root.attrs_start
+    loop {
+        let .Some(a) = next_xml_attr(data, ap, root.attrs_end)? else { break }
+        ap = a.next_pos
+        if std.bytes.eq(a.name, "version") {
+            version_opt = .Some(unescape_xml_to_str(a.value, a.value_offset, mut scratch)?)
+        }
+    }
+    let version: str = match version_opt {
+        .Some(v) => v,
+        .None => fail .UnsupportedVersion { version: "" },
+    }
+    let vb: [u8] = version
+    if !is_valid_opml_version(vb) {
+        fail .UnsupportedVersion { version }
+    }
+
+    if root.self_closing {
+        fail .MissingBody
+    }
+
+    let head_opt: Option<Head> = .None
+    let body_opt: Option<Body> = .None
+    let total_outlines: u64 = 0u64
+    p = root.next_pos
+
+    loop {
+        let lt: u64 = next_xml_tag_pos(data, p, end)?
+        if lt >= end {
+            fail .XmlUnexpectedEof
+        }
+        if data[lt + 1u64] == '/' {
+            let (close_name, _) = scan_close_tag(data, lt, end)?
+            if !std.bytes.eq(close_name, "opml") {
+                fail .XmlTagMismatch { offset: lt }
+            }
+            break
+        }
+        let tag: XmlTagHeader = scan_open_tag(data, lt, end)?
+        if std.bytes.eq(tag.name, "head") {
+            if tag.self_closing {
+                head_opt = .Some(Head {})
+                p = tag.next_pos
+            } else {
+                let (h, after) = parse_head_dom(data, tag.next_pos, end, limits, mut scratch)?
+                head_opt = .Some(move h)
+                p = after
+            }
+        } else if std.bytes.eq(tag.name, "body") {
+            if tag.self_closing {
+                body_opt = .Some(Body {})
+                p = tag.next_pos
+            } else {
+                let (b, after) = parse_body_dom(data, tag.next_pos, end, limits, mut total_outlines, mut scratch)?
+                body_opt = .Some(move b)
+                p = after
+            }
+        } else {
+            p = if tag.self_closing {
+                tag.next_pos
+            } else {
+                skip_xml_element(data, tag.next_pos, end, 2u64, limits)?
+            }
+        }
+    }
+
+    let body: Body = match body_opt {
+        .Some(b) => b,
+        .None => fail .MissingBody,
+    }
+    if body.outlines.is_empty() && !limits.allow_empty_body {
+        fail .BodyHasNoOutlines
+    }
+
+    Opml {
+        version: move version,
+        head: move head_opt,
+        body: move body,
+    }
+}
+
+/// Parses an OPML 1.0, 1.1, or 2.0 XML document from UTF-8 bytes with default [[OpmlLimits]].
+pub fn parse_opml(data: [u8]) -> Opml fails { OpmlError } {
+    parse_opml_with_limits(data, OpmlLimits.default())?
+}
+
+/// Parses an OPML 1.0, 1.1, or 2.0 XML document from a `str` with default [[OpmlLimits]].
+pub fn parse_opml_str(xml: str) -> Opml fails { OpmlError } {
+    let b: [u8] = xml
+    parse_opml_with_limits(b, OpmlLimits.default())?
+}

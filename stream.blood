@@ -1,0 +1,698 @@
+/// Strictly zero-allocation streaming OPML pull parser (`OpmlStream`), zero-copy attribute
+/// and head views (`OutlineAttrsView`, `HeadView`), functional fold (`fold_opml_stream`),
+/// and streaming summary scanner (`scan_opml_summary`) — all proven under
+/// `@budget(max_heap_allocs: 0)`.
+namespace opml_outline
+
+/// Identifies one of the 13 standard OPML 1.0/2.0 `<head>` metadata fields.
+@derive(Copy, Eq, Show)
+pub enum HeadFieldKind {
+    Title
+    DateCreated
+    DateModified
+    OwnerName
+    OwnerEmail
+    OwnerId
+    Docs
+    ExpansionState
+    VertScrollState
+    WindowTop
+    WindowLeft
+    WindowBottom
+    WindowRight
+}
+
+/// Zero-copy stack view of the 13 `<head>` fields (all string slices borrow raw XML
+/// content directly from the input `[u8]`).
+pub struct HeadView {
+    pub present: bool = false
+    pub title: Option<[u8]> = .None
+    pub title_offset: u64 = 0u64
+    pub date_created: Option<[u8]> = .None
+    pub date_created_offset: u64 = 0u64
+    pub date_modified: Option<[u8]> = .None
+    pub date_modified_offset: u64 = 0u64
+    pub owner_name: Option<[u8]> = .None
+    pub owner_name_offset: u64 = 0u64
+    pub owner_email: Option<[u8]> = .None
+    pub owner_email_offset: u64 = 0u64
+    pub owner_id: Option<[u8]> = .None
+    pub owner_id_offset: u64 = 0u64
+    pub docs: Option<[u8]> = .None
+    pub docs_offset: u64 = 0u64
+    pub expansion_state: Option<[u8]> = .None
+    pub expansion_state_offset: u64 = 0u64
+    pub vert_scroll_state: Option<i32> = .None
+    pub window_top: Option<i32> = .None
+    pub window_left: Option<i32> = .None
+    pub window_bottom: Option<i32> = .None
+    pub window_right: Option<i32> = .None
+}
+
+/// Creates an empty [[HeadView]].
+pub fn HeadView.new() -> HeadView {
+    HeadView {}
+}
+
+/// Records a string `<head>` field event into `hv` with zero heap allocations.
+pub fn HeadView.apply_field(mut hv: HeadView, kind: HeadFieldKind, raw: [u8], offset: u64) {
+    match kind {
+        .Title => { hv.title = .Some(raw); hv.title_offset = offset }
+        .DateCreated => { hv.date_created = .Some(raw); hv.date_created_offset = offset }
+        .DateModified => { hv.date_modified = .Some(raw); hv.date_modified_offset = offset }
+        .OwnerName => { hv.owner_name = .Some(raw); hv.owner_name_offset = offset }
+        .OwnerEmail => { hv.owner_email = .Some(raw); hv.owner_email_offset = offset }
+        .OwnerId => { hv.owner_id = .Some(raw); hv.owner_id_offset = offset }
+        .Docs => { hv.docs = .Some(raw); hv.docs_offset = offset }
+        .ExpansionState => { hv.expansion_state = .Some(raw); hv.expansion_state_offset = offset }
+        _ => {}
+    }
+}
+
+/// Records an integer `<head>` field event into `hv` with zero heap allocations.
+pub fn HeadView.apply_int_field(mut hv: HeadView, kind: HeadFieldKind, value: i32) {
+    match kind {
+        .VertScrollState => { hv.vert_scroll_state = .Some(value) }
+        .WindowTop => { hv.window_top = .Some(value) }
+        .WindowLeft => { hv.window_left = .Some(value) }
+        .WindowBottom => { hv.window_bottom = .Some(value) }
+        .WindowRight => { hv.window_right = .Some(value) }
+        _ => {}
+    }
+}
+
+/// Zero-copy stack view of all 13 standard OPML attributes parsed from a single `<outline>` tag.
+pub struct OutlineAttrsView {
+    pub text: [u8]
+    pub text_offset: u64
+    pub has_text: bool
+    pub outline_type: Option<[u8]>
+    pub outline_type_offset: u64
+    pub title: Option<[u8]>
+    pub title_offset: u64
+    pub xml_url: Option<[u8]>
+    pub xml_url_offset: u64
+    pub html_url: Option<[u8]>
+    pub html_url_offset: u64
+    pub description: Option<[u8]>
+    pub description_offset: u64
+    pub category: Option<[u8]>
+    pub category_offset: u64
+    pub language: Option<[u8]>
+    pub language_offset: u64
+    pub created: Option<[u8]>
+    pub created_offset: u64
+    pub version: Option<[u8]>
+    pub version_offset: u64
+    pub url: Option<[u8]>
+    pub url_offset: u64
+    pub is_comment: Option<bool>
+    pub is_breakpoint: Option<bool>
+    pub attr_count: u64
+}
+
+/// Parses all standard attributes in `xml[attrs_start..attrs_end]` in a single linear pass
+/// with strictly zero heap allocations (`@budget(max_heap_allocs: 0)` safe).
+pub fn parse_outline_attrs_view(
+    xml: [u8],
+    attrs_start: u64,
+    attrs_end: u64,
+    limits: OpmlLimits,
+) -> OutlineAttrsView fails { OpmlError } {
+    let empty: [u8] = xml[attrs_start..attrs_start]
+    let out: OutlineAttrsView = OutlineAttrsView {
+        text: empty,
+        text_offset: attrs_start,
+        has_text: false,
+        outline_type: .None,
+        outline_type_offset: attrs_start,
+        title: .None,
+        title_offset: attrs_start,
+        xml_url: .None,
+        xml_url_offset: attrs_start,
+        html_url: .None,
+        html_url_offset: attrs_start,
+        description: .None,
+        description_offset: attrs_start,
+        category: .None,
+        category_offset: attrs_start,
+        language: .None,
+        language_offset: attrs_start,
+        created: .None,
+        created_offset: attrs_start,
+        version: .None,
+        version_offset: attrs_start,
+        url: .None,
+        url_offset: attrs_start,
+        is_comment: .None,
+        is_breakpoint: .None,
+        attr_count: 0u64,
+    }
+    let p: u64 = attrs_start
+    loop {
+        let .Some(a) = next_xml_attr(xml, p, attrs_end)? else { break }
+        out.attr_count += 1u64
+        if out.attr_count > limits.max_attrs_per_outline {
+            fail .LimitExceeded {
+                kind: "attrs_per_outline",
+                actual: out.attr_count,
+                limit: limits.max_attrs_per_outline,
+            }
+        }
+        p = a.next_pos
+        let an: [u8] = a.name
+        let alen: u64 = an.len()
+        if alen == 4u64 {
+            let b0: u8 = an[0u64]
+            if b0 == 't' && an[1u64] == 'e' && an[2u64] == 'x' && an[3u64] == 't' {
+                out.text = a.value
+                out.text_offset = a.value_offset
+                out.has_text = true
+            } else if b0 == 't' && an[1u64] == 'y' && an[2u64] == 'p' && an[3u64] == 'e' {
+                out.outline_type = .Some(a.value)
+                out.outline_type_offset = a.value_offset
+            }
+        } else if alen == 5u64 && std.bytes.eq(an, "title") {
+            out.title = .Some(a.value)
+            out.title_offset = a.value_offset
+        } else if alen == 6u64 && std.bytes.eq(an, "xmlUrl") {
+            out.xml_url = .Some(a.value)
+            out.xml_url_offset = a.value_offset
+        } else if alen == 7u64 {
+            let b0: u8 = an[0u64]
+            if b0 == 'h' && std.bytes.eq(an, "htmlUrl") {
+                out.html_url = .Some(a.value)
+                out.html_url_offset = a.value_offset
+            } else if b0 == 'c' && std.bytes.eq(an, "created") {
+                out.created = .Some(a.value)
+                out.created_offset = a.value_offset
+            } else if b0 == 'v' && std.bytes.eq(an, "version") {
+                out.version = .Some(a.value)
+                out.version_offset = a.value_offset
+            }
+        } else if alen == 8u64 {
+            let b0: u8 = an[0u64]
+            if b0 == 'c' && std.bytes.eq(an, "category") {
+                out.category = .Some(a.value)
+                out.category_offset = a.value_offset
+            } else if b0 == 'l' && std.bytes.eq(an, "language") {
+                out.language = .Some(a.value)
+                out.language_offset = a.value_offset
+            }
+        } else if alen == 11u64 && std.bytes.eq(an, "description") {
+            out.description = .Some(a.value)
+            out.description_offset = a.value_offset
+        } else if alen == 9u64 && std.bytes.eq(an, "isComment") {
+            out.is_comment = .Some(parse_xml_bool(a.value, "isComment", a.value_offset)?)
+        } else if alen == 12u64 && std.bytes.eq(an, "isBreakpoint") {
+            out.is_breakpoint = .Some(parse_xml_bool(a.value, "isBreakpoint", a.value_offset)?)
+        } else if alen == 3u64 && std.bytes.eq(an, "url") {
+            out.url = .Some(a.value)
+            out.url_offset = a.value_offset
+        }
+    }
+    out
+}
+
+/// Zero-copy streaming event emitted by [[OpmlStream]].
+@derive(Copy)
+pub enum OpmlEvent {
+    /// Opening `<opml version="...">` root element.
+    OpmlStart { version: [u8] }
+    /// Opening `<head>` element.
+    HeadStart
+    /// A string metadata element inside `<head>` (`raw` is the inner XML content slice).
+    HeadField { kind: HeadFieldKind, raw: [u8], base_offset: u64 }
+    /// A parsed signed 32-bit integer metadata element inside `<head>`.
+    HeadIntField { kind: HeadFieldKind, value: i32 }
+    /// Closing `</head>` (or immediately after `<head/>`).
+    HeadEnd
+    /// Opening `<body>` element.
+    BodyStart
+    /// Opening `<outline ...>` in DFS pre-order (`depth` is `0` for top-level outlines).
+    OutlineStart { depth: u64, attrs_start: u64, attrs_end: u64, self_closing: bool }
+    /// Closing `</outline>` (or immediately after `<outline .../>`) with exact direct `children_count`.
+    OutlineEnd { depth: u64, children_count: u64 }
+    /// Closing `</body>` element.
+    BodyEnd
+    /// Closing `</opml>` element.
+    OpmlEnd
+}
+
+priv const STATE_INIT: u8 = 0u8
+priv const STATE_IN_OPML: u8 = 1u8
+priv const STATE_IN_HEAD: u8 = 2u8
+priv const STATE_IN_BODY: u8 = 3u8
+priv const STATE_AFTER_BODY: u8 = 4u8
+priv const STATE_DONE: u8 = 5u8
+
+/// Strictly zero-allocation pull-based streaming parser over an OPML `[u8]` slice.
+///
+/// Tracks exact `<outline>` nesting depth and direct `children_count` up to
+/// `min(limits.max_depth, STREAM_MAX_DEPTH)` using a fixed stack array — zero heap allocations.
+pub struct OpmlStream {
+    priv xml: [u8]
+    priv pos: u64
+    priv end: u64
+    priv limits: OpmlLimits
+    priv state: u8
+    priv pending_head_end: bool
+    priv pending_body_end: bool
+    priv pending_self_close: bool
+    priv pending_self_close_depth: u64
+    priv seen_body: bool
+    priv outline_depth: u64
+    priv total_outlines: u64
+    priv children_counts: [u64; 128]
+}
+
+/// Constructs a new zero-allocation [[OpmlStream]] over `xml` with `limits`.
+/// Validates `max_input_bytes` and UTF-8 immediately with zero heap allocations.
+pub fn OpmlStream.new(xml: [u8], limits: OpmlLimits) -> OpmlStream fails { OpmlError } {
+    let end: u64 = xml.len()
+    if end > limits.max_input_bytes {
+        fail .LimitExceeded { kind: "input_bytes", actual: end, limit: limits.max_input_bytes }
+    }
+    if !std.bytes.is_valid_utf8(xml) {
+        fail .InvalidUtf8
+    }
+    OpmlStream {
+        xml,
+        pos: xml_strip_bom(xml),
+        end,
+        limits,
+        state: STATE_INIT,
+        pending_head_end: false,
+        pending_body_end: false,
+        pending_self_close: false,
+        pending_self_close_depth: 0u64,
+        seen_body: false,
+        outline_depth: 0u64,
+        total_outlines: 0u64,
+        children_counts: [0u64; 128],
+    }
+}
+
+/// Returns the total number of `<outline>` elements visited so far.
+pub fn OpmlStream.total_outlines(s: OpmlStream) -> u64 {
+    s.total_outlines
+}
+
+priv fn parse_stream_head_i32(raw: [u8], field: str, offset: u64) -> i32 fails { OpmlError } {
+    let n: u64 = raw.len()
+    if std.bytes.find_byte(raw, 0u64, n, '<') >= n && std.bytes.find_byte(raw, 0u64, n, '&') >= n {
+        return parse_xml_i32(raw, field, offset)?
+    }
+    // Zero-alloc fixed stack decode for integer fields containing CDATA/comments/entities
+    let buf: [u8; 32] = [0u8; 32]
+    let k: u64 = 0u64
+    let p: u64 = 0u64
+    loop {
+        let .Some(seg) = next_element_decoded_segment(raw, mut p, offset)? else { break }
+        match seg {
+            .Slice(sl) => {
+                let i: u64 = 0u64
+                while i < sl.len() {
+                    if k >= 32u64 {
+                        fail .InvalidInteger { field: field.clone(), offset }
+                    }
+                    buf[k] = sl[i]
+                    k += 1u64
+                    i += 1u64
+                }
+            }
+            .Char { b0, b1, b2, b3, len } => {
+                if k + len.to_u64() > 32u64 {
+                    fail .InvalidInteger { field: field.clone(), offset }
+                }
+                buf[k] = b0
+                k += 1u64
+                if len >= 2u8 { buf[k] = b1; k += 1u64 }
+                if len >= 3u8 { buf[k] = b2; k += 1u64 }
+                if len >= 4u8 { buf[k] = b3; k += 1u64 }
+            }
+        }
+    }
+    parse_xml_i32(buf[0u64..k], field, offset)?
+}
+
+/// Advances the stream and returns the next [[OpmlEvent]], or `.None` when complete.
+/// Strictly zero heap allocations (`@budget(max_heap_allocs: 0)` safe).
+pub fn OpmlStream.next(mut s: OpmlStream) -> Option<OpmlEvent> fails { OpmlError } {
+    let xml: [u8] = s.xml
+    let end: u64 = s.end
+
+    if s.pending_head_end {
+        s.pending_head_end = false
+        return .Some(.HeadEnd)
+    }
+    if s.pending_self_close {
+        s.pending_self_close = false
+        return .Some(.OutlineEnd { depth: s.pending_self_close_depth, children_count: 0u64 })
+    }
+    if s.pending_body_end {
+        s.pending_body_end = false
+        s.state = STATE_AFTER_BODY
+        return .Some(.BodyEnd)
+    }
+
+    if s.state == STATE_DONE {
+        return .None
+    }
+
+    if s.state == STATE_INIT {
+        let p: u64 = next_prolog_tag_pos(xml, s.pos, end)?
+        if p >= end || xml[p + 1u64] == '/' {
+            fail .MissingRootOpml
+        }
+        let root: XmlTagHeader = scan_open_tag(xml, p, end)?
+        if !std.bytes.eq(root.name, "opml") {
+            fail .MissingRootOpml
+        }
+        let found_ver: bool = false
+        let ver_slice: [u8] = xml[p..p]
+        let ap: u64 = root.attrs_start
+        loop {
+            let .Some(a) = next_xml_attr(xml, ap, root.attrs_end)? else { break }
+            ap = a.next_pos
+            if std.bytes.eq(a.name, "version") {
+                found_ver = true
+                ver_slice = a.value
+            }
+        }
+        if !found_ver || !is_valid_opml_version(ver_slice) {
+            fail .UnsupportedVersion { version: "unsupported" }
+        }
+        if root.self_closing {
+            fail .MissingBody
+        }
+        s.pos = root.next_pos
+        s.state = STATE_IN_OPML
+        return .Some(.OpmlStart { version: ver_slice })
+    }
+
+    if s.state == STATE_IN_OPML {
+        loop {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end)?
+            if lt >= end {
+                fail .XmlUnexpectedEof
+            }
+            if xml[lt + 1u64] == '/' {
+                let (close_name, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(close_name, "opml") {
+                    fail .XmlTagMismatch { offset: lt }
+                }
+                if !s.seen_body {
+                    fail .MissingBody
+                }
+                s.pos = after
+                s.state = STATE_DONE
+                return .Some(.OpmlEnd)
+            }
+            let tag: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if std.bytes.eq(tag.name, "head") {
+                s.pos = tag.next_pos
+                if tag.self_closing {
+                    s.pending_head_end = true
+                } else {
+                    s.state = STATE_IN_HEAD
+                }
+                return .Some(.HeadStart)
+            } else if std.bytes.eq(tag.name, "body") {
+                s.seen_body = true
+                s.pos = tag.next_pos
+                if tag.self_closing {
+                    if !s.limits.allow_empty_body {
+                        fail .BodyHasNoOutlines
+                    }
+                    s.pending_body_end = true
+                } else {
+                    s.state = STATE_IN_BODY
+                }
+                return .Some(.BodyStart)
+            } else {
+                s.pos = if tag.self_closing {
+                    tag.next_pos
+                } else {
+                    skip_xml_element(xml, tag.next_pos, end, 2u64, s.limits)?
+                }
+            }
+        }
+    }
+
+    if s.state == STATE_IN_HEAD {
+        loop {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end)?
+            if lt >= end {
+                fail .XmlUnexpectedEof
+            }
+            if xml[lt + 1u64] == '/' {
+                let (close_name, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(close_name, "head") {
+                    fail .XmlTagMismatch { offset: lt }
+                }
+                s.pos = after
+                s.state = STATE_IN_OPML
+                return .Some(.HeadEnd)
+            }
+            let tag: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            let nm: [u8] = tag.name
+            let nlen: u64 = nm.len()
+            let str_kind: Option<HeadFieldKind> = .None
+            let int_kind: Option<HeadFieldKind> = .None
+            let int_name: str = ""
+
+            if nlen == 5u64 && std.bytes.eq(nm, "title") { str_kind = .Some(.Title) }
+            else if nlen == 11u64 && std.bytes.eq(nm, "dateCreated") { str_kind = .Some(.DateCreated) }
+            else if nlen == 12u64 && std.bytes.eq(nm, "dateModified") { str_kind = .Some(.DateModified) }
+            else if nlen == 9u64 && std.bytes.eq(nm, "ownerName") { str_kind = .Some(.OwnerName) }
+            else if nlen == 10u64 && std.bytes.eq(nm, "ownerEmail") { str_kind = .Some(.OwnerEmail) }
+            else if nlen == 7u64 && std.bytes.eq(nm, "ownerId") { str_kind = .Some(.OwnerId) }
+            else if nlen == 4u64 && std.bytes.eq(nm, "docs") { str_kind = .Some(.Docs) }
+            else if nlen == 14u64 && std.bytes.eq(nm, "expansionState") { str_kind = .Some(.ExpansionState) }
+            else if nlen == 15u64 && std.bytes.eq(nm, "vertScrollState") {
+                int_kind = .Some(.VertScrollState)
+                int_name = "vertScrollState"
+            } else if nlen == 9u64 && std.bytes.eq(nm, "windowTop") {
+                int_kind = .Some(.WindowTop)
+                int_name = "windowTop"
+            } else if nlen == 10u64 && std.bytes.eq(nm, "windowLeft") {
+                int_kind = .Some(.WindowLeft)
+                int_name = "windowLeft"
+            } else if nlen == 12u64 && std.bytes.eq(nm, "windowBottom") {
+                int_kind = .Some(.WindowBottom)
+                int_name = "windowBottom"
+            } else if nlen == 11u64 && std.bytes.eq(nm, "windowRight") {
+                int_kind = .Some(.WindowRight)
+                int_name = "windowRight"
+            }
+
+            match str_kind {
+                .Some(k) => {
+                    if tag.self_closing {
+                        s.pos = tag.next_pos
+                        return .Some(.HeadField { kind: k, raw: xml[lt..lt], base_offset: lt })
+                    }
+                    let (cs, ce, after) = scan_leaf_element_span(xml, tag.next_pos, end, nm)?
+                    s.pos = after
+                    return .Some(.HeadField { kind: k, raw: xml[cs..ce], base_offset: cs })
+                }
+                .None => {}
+            }
+            match int_kind {
+                .Some(k) => {
+                    if tag.self_closing {
+                        fail .InvalidInteger { field: int_name, offset: lt }
+                    }
+                    let (cs, ce, after) = scan_leaf_element_span(xml, tag.next_pos, end, nm)?
+                    s.pos = after
+                    let iv: i32 = parse_stream_head_i32(xml[cs..ce], int_name, cs)?
+                    return .Some(.HeadIntField { kind: k, value: iv })
+                }
+                .None => {}
+            }
+            s.pos = if tag.self_closing {
+                tag.next_pos
+            } else {
+                skip_xml_element(xml, tag.next_pos, end, 2u64, s.limits)?
+            }
+        }
+    }
+
+    if s.state == STATE_IN_BODY {
+        loop {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end)?
+            if lt >= end {
+                fail .XmlUnexpectedEof
+            }
+            if xml[lt + 1u64] == '/' {
+                let (close_name, after) = scan_close_tag(xml, lt, end)?
+                if s.outline_depth > 0u64 {
+                    if !std.bytes.eq(close_name, "outline") {
+                        fail .XmlTagMismatch { offset: lt }
+                    }
+                    s.outline_depth -= 1u64
+                    let d: u64 = s.outline_depth
+                    let cc: u64 = s.children_counts[d]
+                    s.pos = after
+                    return .Some(.OutlineEnd { depth: d, children_count: cc })
+                }
+                if !std.bytes.eq(close_name, "body") {
+                    fail .XmlTagMismatch { offset: lt }
+                }
+                if s.total_outlines == 0u64 && !s.limits.allow_empty_body {
+                    fail .BodyHasNoOutlines
+                }
+                s.pos = after
+                s.state = STATE_AFTER_BODY
+                return .Some(.BodyEnd)
+            }
+
+            let tag: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if std.bytes.eq(tag.name, "outline") {
+                let d: u64 = s.outline_depth
+                let eff_limit: u64 = if s.limits.max_depth < STREAM_MAX_DEPTH {
+                    s.limits.max_depth
+                } else {
+                    STREAM_MAX_DEPTH
+                }
+                if d + 1u64 > eff_limit {
+                    fail .DepthExceeded { depth: d + 1u64, limit: eff_limit }
+                }
+                s.total_outlines += 1u64
+                if s.total_outlines > s.limits.max_outlines {
+                    fail .LimitExceeded {
+                        kind: "outlines",
+                        actual: s.total_outlines,
+                        limit: s.limits.max_outlines,
+                    }
+                }
+                if d > 0u64 {
+                    s.children_counts[d - 1u64] += 1u64
+                }
+                s.pos = tag.next_pos
+                if tag.self_closing {
+                    s.pending_self_close = true
+                    s.pending_self_close_depth = d
+                } else {
+                    s.children_counts[d] = 0u64
+                    s.outline_depth = d + 1u64
+                }
+                return .Some(.OutlineStart {
+                    depth: d,
+                    attrs_start: tag.attrs_start,
+                    attrs_end: tag.attrs_end,
+                    self_closing: tag.self_closing,
+                })
+            } else {
+                s.pos = if tag.self_closing {
+                    tag.next_pos
+                } else {
+                    skip_xml_element(xml, tag.next_pos, end, s.outline_depth + 2u64, s.limits)?
+                }
+            }
+        }
+    }
+
+    // STATE_AFTER_BODY
+    loop {
+        let lt: u64 = next_xml_tag_pos(xml, s.pos, end)?
+        if lt >= end {
+            fail .XmlUnexpectedEof
+        }
+        if xml[lt + 1u64] == '/' {
+            let (close_name, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(close_name, "opml") {
+                fail .XmlTagMismatch { offset: lt }
+            }
+            s.pos = after
+            s.state = STATE_DONE
+            return .Some(.OpmlEnd)
+        }
+        let tag: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        s.pos = if tag.self_closing {
+            tag.next_pos
+        } else {
+            skip_xml_element(xml, tag.next_pos, end, 2u64, s.limits)?
+        }
+    }
+}
+
+/// Folds all [[OpmlEvent]] values of an OPML document into an accumulator `S` using
+/// strictly zero heap allocations (`@budget(max_heap_allocs: 0)` safe when `step` does not allocate).
+pub fn fold_opml_stream<S>(
+    xml: [u8],
+    limits: OpmlLimits,
+    move init: S,
+    step: (S, OpmlEvent) -> S from { step },
+) -> S fails { OpmlError } {
+    let stream: OpmlStream = OpmlStream.new(xml, limits)?
+    let acc: S = move init
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        acc = step(acc, ev)
+    }
+    acc
+}
+
+/// Scans an entire OPML 1.0/1.1/2.0 document directly over `[u8]` with strictly zero heap
+/// allocations (`@budget(max_heap_allocs: 0)` safe), returning structural, feed, folder,
+/// and entity-decoded byte-length totals.
+pub fn scan_opml_summary(xml: [u8], limits: OpmlLimits) -> OpmlSummary fails { OpmlError } {
+    let stream: OpmlStream = OpmlStream.new(xml, limits)?
+    let sum: OpmlSummary = OpmlSummary {}
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        match ev {
+            .OpmlStart { version } => {
+                if version.len() == 3u64 {
+                    sum.version_major = version[0u64] - '0'
+                    sum.version_minor = version[2u64] - '0'
+                }
+            }
+            .HeadStart => {
+                sum.has_head = true
+            }
+            .HeadField { kind: _, raw, base_offset } => {
+                let _ = decoded_element_content_len(raw, base_offset)?
+                sum.head_field_count += 1u64
+            }
+            .HeadIntField { kind: _, value: _ } => {
+                sum.head_field_count += 1u64
+            }
+            .OutlineStart { depth, attrs_start, attrs_end, self_closing: _ } => {
+                sum.total_outlines += 1u64
+                if depth == 0u64 {
+                    sum.top_outline_count += 1u64
+                }
+                if depth + 1u64 > sum.max_depth {
+                    sum.max_depth = depth + 1u64
+                }
+                let attrs: OutlineAttrsView = parse_outline_attrs_view(xml, attrs_start, attrs_end, limits)?
+                if attrs.has_text {
+                    sum.text_bytes += decoded_xml_bytes_len(attrs.text, attrs.text_offset)?
+                }
+                match attrs.xml_url {
+                    .Some(xu) => {
+                        sum.feed_count += 1u64
+                        sum.xml_url_bytes += decoded_xml_bytes_len(xu, attrs.xml_url_offset)?
+                    }
+                    .None => {}
+                }
+                if attrs.is_comment ?? false {
+                    sum.comment_count += 1u64
+                }
+                if attrs.is_breakpoint ?? false {
+                    sum.breakpoint_count += 1u64
+                }
+            }
+            .OutlineEnd { depth: _, children_count } => {
+                if children_count > 0u64 {
+                    sum.folder_count += 1u64
+                }
+            }
+            .HeadEnd | .BodyStart | .BodyEnd | .OpmlEnd => {}
+        }
+    }
+    sum
+}

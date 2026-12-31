@@ -1,0 +1,509 @@
+/// OPML 1.0, 1.1 & 2.0 data model (`Opml`, `Head`, `Body`, `Outline`, `CustomAttr`),
+/// feed subscription utilities (`flatten_feeds`, `add_feed`, `find_by_xml_url`, `dedup_feeds`),
+/// and streaming summary structure (`OpmlSummary`).
+namespace opml_outline
+
+/// A custom (non-standard) XML attribute preserved on an [[Outline]] element.
+@derive(Eq, Show)
+pub struct CustomAttr {
+    /// Attribute name as written in the OPML document.
+    pub name: str
+    /// Entity-decoded attribute value.
+    pub value: str
+}
+
+/// The `<head>` metadata element of an OPML 1.0/2.0 document.
+@derive(Eq, Show)
+pub struct Head {
+    /// The title of the document (`<title>`).
+    pub title: Option<str> = .None
+    /// RFC 822 date-time indicating when the document was created (`<dateCreated>`).
+    pub date_created: Option<str> = .None
+    /// RFC 822 date-time indicating when the document was last modified (`<dateModified>`).
+    pub date_modified: Option<str> = .None
+    /// The name of the document owner (`<ownerName>`).
+    pub owner_name: Option<str> = .None
+    /// The email address of the document owner (`<ownerEmail>`).
+    pub owner_email: Option<str> = .None
+    /// URL of the website of the document owner (`<ownerId>`).
+    pub owner_id: Option<str> = .None
+    /// URL of the documentation for the OPML format used (`<docs>`).
+    pub docs: Option<str> = .None
+    /// Comma-separated list of expanded outline line numbers (`<expansionState>`).
+    pub expansion_state: Option<str> = .None
+    /// Line number displayed on the top line of the outliner window (`<vertScrollState>`).
+    pub vert_scroll_state: Option<i32> = .None
+    /// Pixel location of the top edge of the window (`<windowTop>`).
+    pub window_top: Option<i32> = .None
+    /// Pixel location of the left edge of the window (`<windowLeft>`).
+    pub window_left: Option<i32> = .None
+    /// Pixel location of the bottom edge of the window (`<windowBottom>`).
+    pub window_bottom: Option<i32> = .None
+    /// Pixel location of the right edge of the window (`<windowRight>`).
+    pub window_right: Option<i32> = .None
+}
+
+/// Creates an empty [[Head]] with all metadata fields set to `.None`.
+pub fn Head.new() -> Head {
+    Head {}
+}
+
+/// Returns `true` when all 13 metadata fields of `h` are `.None`.
+pub fn Head.is_empty(h: Head) -> bool {
+    h.title.is_none()
+        && h.date_created.is_none()
+        && h.date_modified.is_none()
+        && h.owner_name.is_none()
+        && h.owner_email.is_none()
+        && h.owner_id.is_none()
+        && h.docs.is_none()
+        && h.expansion_state.is_none()
+        && h.vert_scroll_state.is_none()
+        && h.window_top.is_none()
+        && h.window_left.is_none()
+        && h.window_bottom.is_none()
+        && h.window_right.is_none()
+}
+
+/// Parses `h.expansion_state` (comma-separated unsigned integers such as `"1, 2, 5, 10"`)
+/// into a `Vec<u64>`. Returns an empty vector if `expansion_state` is `.None` or blank.
+pub fn Head.expansion_indices(h: Head) -> Vec<u64> fails { OpmlError } {
+    let out: Vec<u64> = []
+    let .Some(raw_str) = h.expansion_state else {
+        return out
+    }
+    let b: [u8] = raw_str
+    let n: u64 = b.len()
+    let p: u64 = 0u64
+    while p < n {
+        while p < n && (b[p] == ' ' || b[p] == '\t' || b[p] == '\n' || b[p] == '\r') {
+            p += 1u64
+        }
+        if p >= n {
+            break
+        }
+        let comma: u64 = std.bytes.find_byte(b, p, n, ',')
+        let seg_end: u64 = comma
+        while seg_end > p && (b[seg_end - 1u64] == ' ' || b[seg_end - 1u64] == '\t' || b[seg_end - 1u64] == '\n' || b[seg_end - 1u64] == '\r') {
+            seg_end -= 1u64
+        }
+        if seg_end == p {
+            fail .InvalidInteger { field: "expansionState", offset: p }
+        }
+        let val: u64 = 0u64
+        let i: u64 = p
+        while i < seg_end {
+            let c: u8 = b[i]
+            if c < '0' || c > '9' {
+                fail .InvalidInteger { field: "expansionState", offset: i }
+            }
+            if val > 1_844_674_407_370_955_160u64 {
+                fail .InvalidInteger { field: "expansionState", offset: i }
+            }
+            val = val * 10u64 + (c - '0').to_u64()
+            i += 1u64
+        }
+        out.push(val)
+        p = if comma < n { comma + 1u64 } else { n }
+    }
+    out
+}
+
+/// An `<outline>` element of an OPML document (recursive to arbitrary depth).
+@derive(Eq, Show)
+pub struct Outline {
+    /// Display text of the outline (`text`; defaults to `""` if omitted in OPML 1.0).
+    pub text: str = ""
+    /// Interpretation hint such as `"rss"`, `"atom"`, `"link"`, or `"include"` (`type`).
+    pub outline_type: Option<str> = .None
+    /// Whether this outline (and its descendants by convention) is commented out (`isComment`).
+    pub is_comment: Option<bool> = .None
+    /// Whether a script debugger breakpoint is set on this outline (`isBreakpoint`).
+    pub is_breakpoint: Option<bool> = .None
+    /// RFC 822 creation timestamp of this outline (`created`).
+    pub created: Option<str> = .None
+    /// Comma-separated slash-delimited categories or tags (`category`).
+    pub category: Option<str> = .None
+    /// HTTP/HTTPS URL of the XML feed (`xmlUrl`).
+    pub xml_url: Option<str> = .None
+    /// Top-level feed description (`description`).
+    pub description: Option<str> = .None
+    /// Top-level website HTML URL of the feed (`htmlUrl`).
+    pub html_url: Option<str> = .None
+    /// Language tag of the feed (`language`).
+    pub language: Option<str> = .None
+    /// Top-level title of the feed (`title`).
+    pub title: Option<str> = .None
+    /// Feed format version such as `"RSS"`, `"RSS2"`, or `"Atom"` (`version`).
+    pub version: Option<str> = .None
+    /// Generic link URL for `type="link"` or `type="include"` outlines (`url`).
+    pub url: Option<str> = .None
+    /// Any additional non-standard XML attributes in source order.
+    pub extra_attrs: Vec<CustomAttr> = []
+    /// Child `<outline>` elements nested beneath this outline.
+    pub outlines: Vec<Outline> = []
+}
+
+/// Creates a plain [[Outline]] with the given `text`.
+pub fn Outline.new(text: str) -> Outline {
+    Outline { text: text.clone() }
+}
+
+/// Creates an RSS/podcast feed subscription [[Outline]] with `text` and `xml_url`.
+pub fn Outline.feed(text: str, xml_url: str) -> Outline {
+    Outline {
+        text: text.clone(),
+        xml_url: .Some(xml_url.clone()),
+    }
+}
+
+/// Creates a folder/group [[Outline]] with the given display `text`.
+pub fn Outline.folder(text: str) -> Outline {
+    Outline { text: text.clone() }
+}
+
+/// Appends a child feed [[Outline]] (`text`, `xml_url`) to `o.outlines`.
+pub fn Outline.add_feed(mut o: Outline, text: str, xml_url: str) {
+    o.outlines.push(Outline {
+        text: text.clone(),
+        xml_url: .Some(xml_url.clone()),
+    })
+}
+
+/// Appends an arbitrary child [[Outline]] to `o.outlines`.
+pub fn Outline.add_child(mut o: Outline, move child: Outline) {
+    o.outlines.push(move child)
+}
+
+/// Returns `true` if `o` carries an `xmlUrl` subscription attribute.
+pub fn Outline.is_feed(o: Outline) -> bool {
+    o.xml_url.is_some()
+}
+
+/// Returns `true` if `o` acts as a folder (contains child outlines and has no `xmlUrl`).
+pub fn Outline.is_folder(o: Outline) -> bool {
+    !o.outlines.is_empty() && o.xml_url.is_none()
+}
+
+/// Looks up a custom attribute value by exact name on `o`.
+pub fn Outline.get_extra_attr(o: Outline, name: str) -> Option<view str> {
+    let i: u64 = 0u64
+    let n: u64 = o.extra_attrs.len()
+    while i < n {
+        if o.extra_attrs[i].name == name {
+            return .Some(o.extra_attrs[i].value)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Sets or updates a custom attribute `name` on `o`.
+pub fn Outline.set_extra_attr(mut o: Outline, name: str, value: str) {
+    let i: u64 = 0u64
+    let n: u64 = o.extra_attrs.len()
+    while i < n {
+        if o.extra_attrs[i].name == name {
+            o.extra_attrs[i].value = value.clone()
+            return
+        }
+        i += 1u64
+    }
+    o.extra_attrs.push(CustomAttr { name: name.clone(), value: value.clone() })
+}
+
+/// Counts `o` plus all of its descendant `<outline>` elements.
+pub fn Outline.total_count(o: Outline) -> u64 {
+    let total: u64 = 1u64
+    let i: u64 = 0u64
+    let n: u64 = o.outlines.len()
+    while i < n {
+        total += o.outlines[i].total_count()
+        i += 1u64
+    }
+    total
+}
+
+/// Returns the maximum subtree depth rooted at `o` (1 for a leaf outline).
+pub fn Outline.max_depth(o: Outline) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = o.outlines.len()
+    while i < n {
+        let d: u64 = o.outlines[i].max_depth()
+        if d > best {
+            best = d
+        }
+        i += 1u64
+    }
+    1u64 + best
+}
+
+/// The `<body>` element containing all top-level [[Outline]] elements.
+@derive(Eq, Show)
+pub struct Body {
+    /// Top-level `<outline>` elements.
+    pub outlines: Vec<Outline> = []
+}
+
+/// Creates an empty [[Body]].
+pub fn Body.new() -> Body {
+    Body {}
+}
+
+/// The top-level `<opml>` document.
+@derive(Eq, Show)
+pub struct Opml {
+    /// OPML version attribute (`"1.0"`, `"1.1"`, or `"2.0"`).
+    pub version: str = "2.0"
+    /// Optional `<head>` metadata element.
+    pub head: Option<Head> = .Some(Head {})
+    /// Required `<body>` element containing outlines.
+    pub body: Body = Body {}
+}
+
+/// Creates a default OPML 2.0 document with an empty `<head>` and empty `<body>`.
+pub fn Opml.new() -> Opml {
+    Opml {}
+}
+
+/// Creates an OPML 2.0 document with `<head><title>...</title></head>`.
+pub fn Opml.with_title(title: str) -> Opml {
+    Opml {
+        version: "2.0",
+        head: .Some(Head { title: .Some(title.clone()) }),
+        body: Body {},
+    }
+}
+
+/// Appends a top-level feed subscription `<outline text="..." xmlUrl="..."/>` to `doc.body`.
+pub fn Opml.add_feed(mut doc: Opml, text: str, xml_url: str) {
+    doc.body.outlines.push(Outline {
+        text: text.clone(),
+        xml_url: .Some(xml_url.clone()),
+    })
+}
+
+/// Appends a top-level [[Outline]] to `doc.body`.
+pub fn Opml.add_outline(mut doc: Opml, move outline: Outline) {
+    doc.body.outlines.push(move outline)
+}
+
+/// Returns the total number of `<outline>` elements in `doc` across all nesting levels.
+pub fn Opml.outline_count(doc: Opml) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = doc.body.outlines.len()
+    while i < n {
+        total += doc.body.outlines[i].total_count()
+        i += 1u64
+    }
+    total
+}
+
+/// Returns the maximum nesting depth of `<outline>` elements in `doc` (0 if empty).
+pub fn Opml.max_depth(doc: Opml) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = doc.body.outlines.len()
+    while i < n {
+        let d: u64 = doc.body.outlines[i].max_depth()
+        if d > best {
+            best = d
+        }
+        i += 1u64
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Feed Subscription Utilities
+// ---------------------------------------------------------------------------
+
+/// A flattened feed subscription extracted from an [[Opml]] hierarchy, together with
+/// its enclosing folder path and inherited `is_comment` flag.
+@derive(Eq, Show)
+pub struct FlattenedFeed {
+    /// Display text (`text`) of the feed outline.
+    pub text: str
+    /// Optional feed title (`title`).
+    pub title: Option<str>
+    /// Feed XML URL (`xmlUrl`).
+    pub xml_url: str
+    /// Optional website HTML URL (`htmlUrl`).
+    pub html_url: Option<str>
+    /// Optional feed description (`description`).
+    pub description: Option<str>
+    /// Optional outline type (`type`, e.g. `"rss"`, `"atom"`).
+    pub outline_type: Option<str>
+    /// Optional language tag (`language`).
+    pub language: Option<str>
+    /// Optional feed format version (`version`).
+    pub version: Option<str>
+    /// Optional category string (`category`).
+    pub category: Option<str>
+    /// Optional creation date (`created`).
+    pub created: Option<str>
+    /// Effective comment status (`true` if this outline or any ancestor has `isComment="true"`).
+    pub is_comment: bool
+    /// Ordered list of ancestor folder `text` labels from top level down to immediate parent.
+    pub folder_path: Vec<str>
+    /// Zero-based outline depth in `<body>` (`0` for top-level feeds).
+    pub depth: u64
+}
+
+priv fn collect_flattened_feeds(
+    o: Outline,
+    depth: u64,
+    inherited_comment: bool,
+    mut path: Vec<str>,
+    mut out: Vec<FlattenedFeed>,
+) {
+    let eff_comment: bool = inherited_comment || (o.is_comment ?? false)
+    match o.xml_url {
+        .Some(xu) => {
+            out.push(FlattenedFeed {
+                text: o.text.clone(),
+                title: o.title.clone(),
+                xml_url: xu.clone(),
+                html_url: o.html_url.clone(),
+                description: o.description.clone(),
+                outline_type: o.outline_type.clone(),
+                language: o.language.clone(),
+                version: o.version.clone(),
+                category: o.category.clone(),
+                created: o.created.clone(),
+                is_comment: eff_comment,
+                folder_path: path.clone(),
+                depth,
+            })
+        }
+        .None => {}
+    }
+    if !o.outlines.is_empty() {
+        let label: str = if !o.text.is_empty() {
+            o.text.clone()
+        } else {
+            match o.title {
+                .Some(t) => t.clone(),
+                .None => "",
+            }
+        }
+        path.push(move label)
+        let i: u64 = 0u64
+        let n: u64 = o.outlines.len()
+        while i < n {
+            collect_flattened_feeds(o.outlines[i], depth + 1u64, eff_comment, mut path, mut out)
+            i += 1u64
+        }
+        let _ = path.pop() ?? ""
+    }
+}
+
+/// Extracts all subscription outlines containing an `xmlUrl` attribute in DFS pre-order,
+/// attaching each feed's ancestor `folder_path` and inherited `is_comment` status.
+pub fn flatten_feeds(doc: Opml) -> Vec<FlattenedFeed> {
+    let out: Vec<FlattenedFeed> = []
+    let path: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = doc.body.outlines.len()
+    while i < n {
+        collect_flattened_feeds(doc.body.outlines[i], 0u64, false, mut path, mut out)
+        i += 1u64
+    }
+    out
+}
+
+/// Convenience helper that appends a feed `<outline text="..." xmlUrl="..."/>` to `doc.body`.
+pub fn add_feed(mut doc: Opml, text: str, xml_url: str) {
+    doc.add_feed(text, xml_url)
+}
+
+priv fn find_outline_by_xml_url(o: Outline, target: str) -> Option<Outline> {
+    match o.xml_url {
+        .Some(xu) => {
+            if xu == target {
+                return .Some(o.clone())
+            }
+        }
+        .None => {}
+    }
+    let i: u64 = 0u64
+    let n: u64 = o.outlines.len()
+    while i < n {
+        let found: Option<Outline> = find_outline_by_xml_url(o.outlines[i], target)
+        if found.is_some() {
+            return found
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the first [[Outline]] in `doc` (DFS pre-order) whose `xml_url` equals `xml_url`.
+pub fn find_by_xml_url(doc: Opml, xml_url: str) -> Option<Outline> {
+    let i: u64 = 0u64
+    let n: u64 = doc.body.outlines.len()
+    while i < n {
+        let found: Option<Outline> = find_outline_by_xml_url(doc.body.outlines[i], xml_url)
+        if found.is_some() {
+            return found
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Flattens all feeds in `doc` and removes duplicate entries sharing the same `xml_url`,
+/// preserving the first occurrence order (uses keyed SipHash `std.SecureMap`).
+pub fn dedup_feeds(doc: Opml) -> Vec<FlattenedFeed> {
+    let all: Vec<FlattenedFeed> = flatten_feeds(doc)
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        0x4fu8, 0x50u8, 0x4du8, 0x4cu8, 0x32u8, 0x30u8, 0x5fu8, 0x44u8,
+        0x45u8, 0x44u8, 0x55u8, 0x50u8, 0x5fu8, 0x4bu8, 0x45u8, 0x59u8,
+    ])
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(key)
+    let out: Vec<FlattenedFeed> = []
+    for feed in move all {
+        if !seen.contains_str(feed.xml_url) {
+            seen.insert(feed.xml_url.clone(), true)
+            out.push(move feed)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming Summary
+// ---------------------------------------------------------------------------
+
+/// Structural summary produced by [[scan_opml_summary]] with strictly zero heap allocations.
+@derive(Eq, Show)
+pub struct OpmlSummary {
+    /// Major OPML version digit (`1` or `2`).
+    pub version_major: u8 = 0u8
+    /// Minor OPML version digit (`0` or `1`).
+    pub version_minor: u8 = 0u8
+    /// Whether a `<head>` element was present.
+    pub has_head: bool = false
+    /// Number of recognized metadata fields populated in `<head>`.
+    pub head_field_count: u64 = 0u64
+    /// Number of top-level `<outline>` elements directly inside `<body>`.
+    pub top_outline_count: u64 = 0u64
+    /// Total `<outline>` elements across all depths.
+    pub total_outlines: u64 = 0u64
+    /// Number of `<outline>` elements carrying an `xmlUrl` attribute.
+    pub feed_count: u64 = 0u64
+    /// Number of `<outline>` elements containing at least one child `<outline>`.
+    pub folder_count: u64 = 0u64
+    /// Number of `<outline>` elements with `isComment="true"`.
+    pub comment_count: u64 = 0u64
+    /// Number of `<outline>` elements with `isBreakpoint="true"`.
+    pub breakpoint_count: u64 = 0u64
+    /// Maximum `<outline>` nesting depth observed (1 for flat outlines).
+    pub max_depth: u64 = 0u64
+    /// Sum of entity-decoded UTF-8 byte lengths of all `text` attributes.
+    pub text_bytes: u64 = 0u64
+    /// Sum of entity-decoded UTF-8 byte lengths of all `xmlUrl` attributes.
+    pub xml_url_bytes: u64 = 0u64
+}
