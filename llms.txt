@@ -1,0 +1,26 @@
+# opml-outline (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep OPML 1.0/1.1/2.0 podcast & RSS outline XML codec: DOM-less parser, zero-alloc OpmlStream, feed flattener/dedup & OpmlWriter
+
+- Version: v0.1.0
+- Package name: opml_outline
+- Install: `blood pkg add github:Blood-Libs/opml-outline@v0.1.0 --name opml_outline`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/opml-outline
+- Docs: https://blood-libs.github.io/opml-outline/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.325 ms vs Rust 0.953 ms (2.93x Rust/Blood)
+- WASM32: Blood 0.442 ms vs Rust 1.206 ms
+- Native ELF: Blood 190.9 KiB vs Rust 380.7 KiB (-50%)
+- Peak RSS: Blood 1932 KiB vs Rust 3264 KiB (-41%)
+
+## Modules (5 source files, 4279 LOC, 35 pub fn)
+- `error.blood` (59 LOC, 0 pub fn, 3 pub types)
+- `parser.blood` (1220 LOC, 22 pub fn, 3 pub types)
+- `stream.blood` (698 LOC, 3 pub fn, 5 pub types)
+- `types.blood` (509 LOC, 4 pub fn, 7 pub types)
+- `writer.blood` (417 LOC, 6 pub fn, 2 pub types)
