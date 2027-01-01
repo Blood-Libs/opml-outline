@@ -1,8 +1,18 @@
 # `opml_outline`
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/opml-outline@v0.1.0 --name opml_outline` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/opml-outline/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/opml-outline/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/opml-outline@v0.1.0 --name opml_outline`
+> **Docs & Benchmarks:** [blood-libs.github.io/opml-outline/](https://blood-libs.github.io/opml-outline/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.325 ms | 0.953 ms | **Blood 2.93× faster** |
+| WASM32 `Oz` gz | 15.0 KiB | 31.5 KiB | -52% |
+| Native ELF / RSS | 190.9 KiB / 1932 KiB | 380.7 KiB / 3264 KiB | -50% ELF |
+| LLVM Tests | 39/39 passed (0.92s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure-Blood (`v0.0.26`) codec for **OPML 1.0, 1.1 & 2.0 (Outline Processor Markup Language)** —
 used for podcast subscription lists, RSS/Atom feed directories, blogrolls, and hierarchical outline
